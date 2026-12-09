@@ -9273,3 +9273,978 @@ extern "C" __global__ void g4_persistent_k4096_m4(
         }
     }
 }
+
+
+// ============================================================================
+// Batched Prefill & Cross-Slot M=8 / M=16 Multi-Stream Kernels
+// ============================================================================
+extern "C" __global__ void rmsnorm_batched_f32(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    float* __restrict__ y,
+    int n,
+    float eps,
+    int gemma_plus1
+) {
+    __shared__ float ws_sm[8];
+    u32 m = bid_x();
+    u32 t = tid_x();
+    u32 wid = t >> 5, lid = t & 31u;
+    const float* xm = x + (u64)m * (u64)n;
+    float* ym = y + (u64)m * (u64)n;
+    float sum = 0.0f;
+    for (int j = (int)t; j < n; j += 256) { float v = xm[j]; sum += v * v; }
+    sum = wave32_sum(sum);
+    if (lid == 0u) ws_sm[wid] = sum;
+    barrier();
+    if (wid == 0u) {
+        float tot = wave32_sum((lid < 8u) ? ws_sm[lid] : 0.0f);
+        if (lid == 0u) ws_sm[0] = __builtin_amdgcn_rsqf(tot / (float)n + eps);
+    }
+    barrier();
+    float r = ws_sm[0];
+    for (int j = (int)t; j < n; j += 256) {
+        float wv = gemma_plus1 ? (1.0f + w[j]) : w[j];
+        ym[j] = xm[j] * r * wv;
+    }
+}
+
+extern "C" __global__ void embed_bf16_to_f32_batched(
+    const u16* __restrict__ embed_bf16,
+    const u32* __restrict__ tok_ids,
+    float* __restrict__ out_f32,
+    int hidden
+) {
+    u32 m = bid_x();
+    u32 col = bid_y() * 256u + tid_x();
+    if ((int)col < hidden) {
+        u32 tok = tok_ids[m];
+        u32 bits = ((u32)embed_bf16[(u64)tok * (u64)hidden + (u64)col]) << 16;
+        out_f32[(u64)m * (u64)hidden + (u64)col] = __builtin_bit_cast(float, bits);
+    }
+}
+
+extern "C" __global__ void embed_hc4_batched_f32(
+    const u16* __restrict__ embed_bf16,
+    const u32* __restrict__ tok_ids,
+    float* __restrict__ h_stream,
+    int hidden
+) {
+    u32 m = bid_x();
+    u32 col = bid_y() * 256u + tid_x();
+    if ((int)col < hidden) {
+        u32 tok = tok_ids[m];
+        u32 bits = ((u32)embed_bf16[(u64)tok * (u64)hidden + (u64)col]) << 16;
+        float v = __builtin_bit_cast(float, bits);
+        float* row = h_stream + (u64)m * (u64)(hidden * 4);
+        row[col]                    = v;
+        row[col + (u32)hidden]      = v;
+        row[col + (u32)hidden * 2u] = v;
+        row[col + (u32)hidden * 3u] = v;
+    }
+}
+
+extern "C" __global__ void moe_dn_g3_dedup_m8(
+    const u32x4* __restrict__ Wd,
+    const f16*   __restrict__ Sd,
+    const int*   __restrict__ uniq_eids,
+    const u64*   __restrict__ uniq_slots,
+    const float* __restrict__ top8_w,          // [64] f32
+    const f16x2* __restrict__ X_inter_h256,    // [64, 256] f16x2
+    float*       __restrict__ Y_out,           // [64, 2048] f32 (slot_out)
+    int N_hidden, int K_inter
+) {
+    u32 u_idx = bid_y();
+    int eid = uniq_eids[u_idx];
+    if (eid < 0) return;
+
+    int slots[8];
+    int mask = 0;
+    u64 ps_u = uniq_slots[u_idx];
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        u32 km = (u32)((ps_u >> (m * 8)) & 0xFFull);
+        if (km < 8u) { slots[m] = m * 8 + (int)km; mask |= (1 << m); }
+        else { slots[m] = -1; }
+    }
+    if (mask == 0) return;
+
+    u32 tid = tid_x();
+    u32 qw  = tid >> 2;
+    u32 lid = tid & 3u;
+    int row = (int)(bid_x() * 64u + qw);
+
+    __shared__ f16x2 sm_x[8][4][65];
+    u32 l_ld = tid >> 6;
+    u32 o_ld = tid & 63u;
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        if (mask & (1 << m)) {
+            sm_x[m][l_ld][o_ld] = X_inter_h256[(u64)slots[m] * 256ull + (u64)tid];
+        }
+    }
+    barrier();
+    if (row >= N_hidden) return;
+
+    u64 sc_off = ((u64)eid * (u64)N_hidden + (u64)row) * 4ull;
+    const f16x2 bias = {(f16)-516.0f, (f16)-516.0f};
+    float sc = (float)Sd[sc_off + lid];
+
+    u64 tile_idx = (u64)eid * (u64)(N_hidden >> 6) + (u64)bid_x();
+    const u32x4* wt = Wd + tile_idx * 768ull;
+    u32x4 lo0 = wt[0u   + tid];
+    u32x4 lo1 = wt[256u + tid];
+    u32x4 hi  = wt[512u + tid];
+    u32 lw_a[8] = {lo0.x, lo0.y, lo0.z, lo0.w, lo1.x, lo1.y, lo1.z, lo1.w};
+    u32 hw_a[4] = {hi.x, hi.y, hi.z, hi.w};
+
+    float acc[8] = {0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        u32 lw = lw_a[w];
+        u32 hw16 = (hw_a[w >> 1] >> ((w & 1) * 16)) & 0xFFFFu;
+        int o0 = w * 8;
+        #pragma unroll
+        for (int p = 0; p < 8; ++p) {
+            u32 w_lo = lw >> (p * 4);
+            u32 w_hi = hw16 >> (p * 2);
+            f16x2 wd = __builtin_bit_cast(f16x2,
+                0x60016001u | ((w_lo & 3u) << 1) | ((w_hi & 1u) << 3)
+                            | ((w_lo & 12u) << 15) | ((w_hi & 2u) << 18)) + bias;
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                if (mask & (1 << m)) {
+                    f16x2 xv = sm_x[m][lid][o0 + p];
+                    acc[m] = __builtin_amdgcn_fdot2(wd, xv, acc[m], false);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        if (mask & (1 << m)) {
+            float s = g3_qwave4_sum(acc[m] * sc) * top8_w[slots[m]];
+            if (lid == 0u) Y_out[(u64)slots[m] * (u64)N_hidden + (u64)row] = s;
+        }
+    }
+}
+
+extern "C" __global__ void g4_qkv_k2048_m8(
+    const u32x4* __restrict__ Wq, const f16* __restrict__ Sq,
+    const u32x4* __restrict__ Wk, const f16* __restrict__ Sk,
+    const u32x4* __restrict__ Wv, const f16* __restrict__ Sv,
+    const f16x2* __restrict__ X,  // [8, 1024] f16x2 (K=2048)
+    float*       __restrict__ Yq, // [8, 8192]
+    float*       __restrict__ Yk, // [8, 512]
+    float*       __restrict__ Yv  // [8, 512]
+) {
+    u32 tid = tid_x();
+    u32 wid = tid >> 5;
+    u32 lid = tid & 31u;
+
+    __shared__ u32x4 sm_x[8][8][32];
+    u32 g_l = tid >> 3;
+    u32 q_l = tid & 7u;
+    const u32x4* Xv = (const u32x4*)X;
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        sm_x[m][q_l][g_l] = Xv[(u64)m * 256ull + (u64)g_l * 8ull + (u64)q_l];
+    }
+    barrier();
+
+    const f16x2 bias = {(f16)-1032.0f, (f16)-1032.0f};
+    for (int idx = (int)(bid_x() * 8u + wid); idx < 9216; idx += 1280) {
+        const u32x4* W;
+        const f16* S;
+        float* Y;
+        int row, N;
+        if (idx < 8192) { W = Wq; S = Sq; Y = Yq; row = idx; N = 8192; }
+        else if (idx < 8704) { W = Wk; S = Sk; Y = Yk; row = idx - 8192; N = 512; }
+        else { W = Wv; S = Sv; Y = Yv; row = idx - 8704; N = 512; }
+
+        const u32x4* wr = W + (u64)row * 64ull;
+        float sc = (float)S[(u64)row * 32ull + (u64)lid];
+        u32x4 v0 = wr[lid * 2u + 0u];
+        u32x4 v1 = wr[lid * 2u + 1u];
+        u32 words[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+        f16x2 wh[32];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            u32 u = words[i];
+            wh[i*4+0] = __builtin_bit_cast(f16x2, 0x64006400u | (u & 0xFu) | ((u & 0xF0u) << 12)) + bias;
+            wh[i*4+1] = __builtin_bit_cast(f16x2, 0x64006400u | ((u >> 8) & 0xFu) | ((u & 0xF000u) << 4)) + bias;
+            wh[i*4+2] = __builtin_bit_cast(f16x2, 0x64006400u | ((u >> 16) & 0xFu) | ((u & 0xF00000u) >> 4)) + bias;
+            wh[i*4+3] = __builtin_bit_cast(f16x2, 0x64006400u | ((u >> 24) & 0xFu) | ((u & 0xF0000000u) >> 12)) + bias;
+        }
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            float p = 0.0f;
+            #pragma unroll
+            for (int q = 0; q < 8; ++q) {
+                u32x4 xv = sm_x[m][q][lid];
+                int j = q * 4;
+                p = __builtin_amdgcn_fdot2(wh[j+0], __builtin_bit_cast(f16x2, xv.x), p, false);
+                p = __builtin_amdgcn_fdot2(wh[j+1], __builtin_bit_cast(f16x2, xv.y), p, false);
+                p = __builtin_amdgcn_fdot2(wh[j+2], __builtin_bit_cast(f16x2, xv.z), p, false);
+                p = __builtin_amdgcn_fdot2(wh[j+3], __builtin_bit_cast(f16x2, xv.w), p, false);
+            }
+            float s = wave32_sum(p * sc);
+            if (lid == 0u) Y[(u64)m * (u64)N + (u64)row] = s;
+        }
+    }
+}
+
+extern "C" __global__ void g4_lm_head_argmax_m8(
+    const u32x4* __restrict__ W,
+    const f16*   __restrict__ S,
+    const f16x2* __restrict__ X,       // [8, 1024] f16x2 (K=2048)
+    float*       __restrict__ part_v,  // [8, 160] f32
+    int*         __restrict__ part_i,  // [8, 160] i32
+    int N
+) {
+    u32 tid = tid_x();
+    u32 wid = tid >> 5;
+    u32 lid = tid & 31u;
+
+    __shared__ u32x4 sm_x[8][8][32];
+    u32 g_l = tid >> 3;
+    u32 q_l = tid & 7u;
+    const u32x4* Xv = (const u32x4*)X;
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        sm_x[m][q_l][g_l] = Xv[(u64)m * 256ull + (u64)g_l * 8ull + (u64)q_l];
+    }
+    barrier();
+
+    float bv[8] = {-1e30f,-1e30f,-1e30f,-1e30f,-1e30f,-1e30f,-1e30f,-1e30f};
+    int   bi[8] = {0,0,0,0,0,0,0,0};
+
+    const f16x2 bias = {(f16)-1032.0f, (f16)-1032.0f};
+    for (int row = (int)(bid_x() * 8u + wid); row < N; row += 1280) {
+        const u32x4* wr = W + (u64)row * 64ull;
+        float sc = (float)S[(u64)row * 32ull + (u64)lid];
+        u32x4 v0 = wr[lid * 2u + 0u];
+        u32x4 v1 = wr[lid * 2u + 1u];
+        u32 words[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+        f16x2 wh[32];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            u32 u = words[i];
+            wh[i*4+0] = __builtin_bit_cast(f16x2, 0x64006400u | (u & 0xFu) | ((u & 0xF0u) << 12)) + bias;
+            wh[i*4+1] = __builtin_bit_cast(f16x2, 0x64006400u | ((u >> 8) & 0xFu) | ((u & 0xF000u) << 4)) + bias;
+            wh[i*4+2] = __builtin_bit_cast(f16x2, 0x64006400u | ((u >> 16) & 0xFu) | ((u & 0xF00000u) >> 4)) + bias;
+            wh[i*4+3] = __builtin_bit_cast(f16x2, 0x64006400u | ((u >> 24) & 0xFu) | ((u & 0xF0000000u) >> 12)) + bias;
+        }
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            float p = 0.0f;
+            #pragma unroll
+            for (int q = 0; q < 8; ++q) {
+                u32x4 xv = sm_x[m][q][lid];
+                int j = q * 4;
+                p = __builtin_amdgcn_fdot2(wh[j+0], __builtin_bit_cast(f16x2, xv.x), p, false);
+                p = __builtin_amdgcn_fdot2(wh[j+1], __builtin_bit_cast(f16x2, xv.y), p, false);
+                p = __builtin_amdgcn_fdot2(wh[j+2], __builtin_bit_cast(f16x2, xv.z), p, false);
+                p = __builtin_amdgcn_fdot2(wh[j+3], __builtin_bit_cast(f16x2, xv.w), p, false);
+            }
+            float s = wave32_sum(p * sc);
+            if (lid == 0u && s > bv[m]) { bv[m] = s; bi[m] = row; }
+        }
+    }
+
+    barrier();
+    float* sm_v = reinterpret_cast<float*>(&sm_x[0][0][0]);
+    int*   sm_i = reinterpret_cast<int*>(sm_v + 64);
+    if (lid == 0u) {
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) { sm_v[m * 8 + wid] = bv[m]; sm_i[m * 8 + wid] = bi[m]; }
+    }
+    barrier();
+    if (tid < 8u) {
+        float best_v = sm_v[tid * 8 + 0];
+        int   best_i = sm_i[tid * 8 + 0];
+        #pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            float v = sm_v[tid * 8 + w];
+            if (v > best_v) { best_v = v; best_i = sm_i[tid * 8 + w]; }
+        }
+        part_v[(u64)tid * 160ull + (u64)bid_x()] = best_v;
+        part_i[(u64)tid * 160ull + (u64)bid_x()] = best_i;
+    }
+}
+
+// ============================================================================
+// M=16 (4 Slots x 4 Tokens) Cross-Slot Batched Dense, MoE Dedup & LM Head Kernels
+// ============================================================================
+extern "C" __global__ void g4_wave32_fdot2_m16(
+    const u32x4* __restrict__ W,
+    const f16*   __restrict__ S,
+    const f16x2* __restrict__ X,
+    float*       __restrict__ Y,
+    int N, int K
+) {
+    u32 tid = tid_x();
+    u32 wid = tid >> 5;
+    u32 lid = tid & 31u;
+    int row = (int)(bid_x() * 8u + wid);
+
+    int ng = K >> 6;
+    u64 w_row_stride = (u64)(K >> 5);
+    const u32x4* Xv = (const u32x4*)X;
+    int k_v4 = K >> 3;
+
+    float acc[16];
+    #pragma unroll
+    for (int m = 0; m < 16; ++m) acc[m] = 0.0f;
+
+    const f16x2 bias = {(f16)-1032.0f, (f16)-1032.0f};
+    __shared__ u32x4 sm_x[8][8][32]; // 32 KiB LDS for m=0..7; m=8..15 hits L1/L2 (128 KiB) with zero extra WG barriers!
+    u32 g_l = tid >> 3;
+    u32 q_l = tid & 7u;
+
+    for (int base_g = 0; base_g < ng; base_g += 32) {
+        if (base_g > 0) barrier();
+        int g_load = base_g + (int)g_l;
+        if (g_load < ng) {
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                sm_x[m][q_l][g_l] = Xv[(u64)m * (u64)k_v4 + (u64)g_load * 8ull + (u64)q_l];
+            }
+        }
+        barrier();
+
+        int g = base_g + (int)lid;
+        if (g < ng && row < N) {
+            const u32x4* wr = W + (u64)row * w_row_stride;
+            float sc = (float)S[(u64)row * (u64)ng + (u64)g];
+            u32x4 v0 = wr[g * 2 + 0];
+            u32x4 v1 = wr[g * 2 + 1];
+            u32 words[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+            f16x2 wh[32];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                u32 u = words[i];
+                wh[i*4+0] = __builtin_bit_cast(f16x2, 0x64006400u | (u & 0xFu) | ((u & 0xF0u) << 12)) + bias;
+                wh[i*4+1] = __builtin_bit_cast(f16x2, 0x64006400u | ((u >> 8) & 0xFu) | ((u & 0xF000u) << 4)) + bias;
+                wh[i*4+2] = __builtin_bit_cast(f16x2, 0x64006400u | ((u >> 16) & 0xFu) | ((u & 0xF00000u) >> 4)) + bias;
+                wh[i*4+3] = __builtin_bit_cast(f16x2, 0x64006400u | ((u >> 24) & 0xFu) | ((u & 0xF0000000u) >> 12)) + bias;
+            }
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                float p = 0.0f;
+                #pragma unroll
+                for (int q = 0; q < 8; ++q) {
+                    u32x4 xv = sm_x[m][q][lid];
+                    int j = q * 4;
+                    p = __builtin_amdgcn_fdot2(wh[j+0], __builtin_bit_cast(f16x2, xv.x), p, false);
+                    p = __builtin_amdgcn_fdot2(wh[j+1], __builtin_bit_cast(f16x2, xv.y), p, false);
+                    p = __builtin_amdgcn_fdot2(wh[j+2], __builtin_bit_cast(f16x2, xv.z), p, false);
+                    p = __builtin_amdgcn_fdot2(wh[j+3], __builtin_bit_cast(f16x2, xv.w), p, false);
+                }
+                acc[m] += p * sc;
+            }
+            #pragma unroll
+            for (int m = 8; m < 16; ++m) {
+                float p = 0.0f;
+                const u32x4* xm = Xv + (u64)m * (u64)k_v4 + (u64)g * 8ull;
+                #pragma unroll
+                for (int q = 0; q < 8; ++q) {
+                    u32x4 xv = xm[q];
+                    int j = q * 4;
+                    p = __builtin_amdgcn_fdot2(wh[j+0], __builtin_bit_cast(f16x2, xv.x), p, false);
+                    p = __builtin_amdgcn_fdot2(wh[j+1], __builtin_bit_cast(f16x2, xv.y), p, false);
+                    p = __builtin_amdgcn_fdot2(wh[j+2], __builtin_bit_cast(f16x2, xv.z), p, false);
+                    p = __builtin_amdgcn_fdot2(wh[j+3], __builtin_bit_cast(f16x2, xv.w), p, false);
+                }
+                acc[m] += p * sc;
+            }
+        }
+    }
+    if (row < N) {
+        #pragma unroll
+        for (int m = 0; m < 16; ++m) {
+            float s = wave32_sum(acc[m]);
+            if (lid == 0u) Y[(u64)m * (u64)N + (u64)row] = s;
+        }
+    }
+}
+
+extern "C" __global__ void g4_qkv_k2048_m16(
+    const u32x4* __restrict__ Wq, const f16* __restrict__ Sq,
+    const u32x4* __restrict__ Wk, const f16* __restrict__ Sk,
+    const u32x4* __restrict__ Wv, const f16* __restrict__ Sv,
+    const f16x2* __restrict__ X,  // [16, 1024] f16x2 (K=2048)
+    float*       __restrict__ Yq, // [16, 8192]
+    float*       __restrict__ Yk, // [16, 512]
+    float*       __restrict__ Yv  // [16, 512]
+) {
+    u32 tid = tid_x();
+    u32 wid = tid >> 5;
+    u32 lid = tid & 31u;
+
+    __shared__ u32x4 sm_x[8][8][32];
+    u32 g_l = tid >> 3;
+    u32 q_l = tid & 7u;
+    const u32x4* Xv = (const u32x4*)X;
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        sm_x[m][q_l][g_l] = Xv[(u64)m * 256ull + (u64)g_l * 8ull + (u64)q_l];
+    }
+    barrier();
+
+    const f16x2 bias = {(f16)-1032.0f, (f16)-1032.0f};
+    for (int idx = (int)(bid_x() * 8u + wid); idx < 9216; idx += 1280) {
+        const u32x4* W;
+        const f16* S;
+        float* Y;
+        int row, N;
+        if (idx < 8192) { W = Wq; S = Sq; Y = Yq; row = idx; N = 8192; }
+        else if (idx < 8704) { W = Wk; S = Sk; Y = Yk; row = idx - 8192; N = 512; }
+        else { W = Wv; S = Sv; Y = Yv; row = idx - 8704; N = 512; }
+
+        const u32x4* wr = W + (u64)row * 64ull;
+        float sc = (float)S[(u64)row * 32ull + (u64)lid];
+        u32x4 v0 = wr[lid * 2u + 0u];
+        u32x4 v1 = wr[lid * 2u + 1u];
+        u32 words[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+        f16x2 wh[32];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            u32 u = words[i];
+            wh[i*4+0] = __builtin_bit_cast(f16x2, 0x64006400u | (u & 0xFu) | ((u & 0xF0u) << 12)) + bias;
+            wh[i*4+1] = __builtin_bit_cast(f16x2, 0x64006400u | ((u >> 8) & 0xFu) | ((u & 0xF000u) << 4)) + bias;
+            wh[i*4+2] = __builtin_bit_cast(f16x2, 0x64006400u | ((u >> 16) & 0xFu) | ((u & 0xF00000u) >> 4)) + bias;
+            wh[i*4+3] = __builtin_bit_cast(f16x2, 0x64006400u | ((u >> 24) & 0xFu) | ((u & 0xF0000000u) >> 12)) + bias;
+        }
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            float p = 0.0f;
+            #pragma unroll
+            for (int q = 0; q < 8; ++q) {
+                u32x4 xv = sm_x[m][q][lid];
+                int j = q * 4;
+                p = __builtin_amdgcn_fdot2(wh[j+0], __builtin_bit_cast(f16x2, xv.x), p, false);
+                p = __builtin_amdgcn_fdot2(wh[j+1], __builtin_bit_cast(f16x2, xv.y), p, false);
+                p = __builtin_amdgcn_fdot2(wh[j+2], __builtin_bit_cast(f16x2, xv.z), p, false);
+                p = __builtin_amdgcn_fdot2(wh[j+3], __builtin_bit_cast(f16x2, xv.w), p, false);
+            }
+            float s = wave32_sum(p * sc);
+            if (lid == 0u) Y[(u64)m * (u64)N + (u64)row] = s;
+        }
+        #pragma unroll
+        for (int m = 8; m < 16; ++m) {
+            float p = 0.0f;
+            const u32x4* xm = Xv + (u64)m * 256ull + (u64)lid * 8ull;
+            #pragma unroll
+            for (int q = 0; q < 8; ++q) {
+                u32x4 xv = xm[q];
+                int j = q * 4;
+                p = __builtin_amdgcn_fdot2(wh[j+0], __builtin_bit_cast(f16x2, xv.x), p, false);
+                p = __builtin_amdgcn_fdot2(wh[j+1], __builtin_bit_cast(f16x2, xv.y), p, false);
+                p = __builtin_amdgcn_fdot2(wh[j+2], __builtin_bit_cast(f16x2, xv.z), p, false);
+                p = __builtin_amdgcn_fdot2(wh[j+3], __builtin_bit_cast(f16x2, xv.w), p, false);
+            }
+            float s = wave32_sum(p * sc);
+            if (lid == 0u) Y[(u64)m * (u64)N + (u64)row] = s;
+        }
+    }
+}
+
+extern "C" __global__ void g4_lm_head_argmax_m16(
+    const u32x4* __restrict__ W,
+    const f16*   __restrict__ S,
+    const f16x2* __restrict__ X,       // [16, 1024] f16x2 (K=2048)
+    float*       __restrict__ part_v,  // [16, 160] f32
+    int*         __restrict__ part_i,  // [16, 160] i32
+    int N
+) {
+    u32 tid = tid_x();
+    u32 wid = tid >> 5;
+    u32 lid = tid & 31u;
+
+    __shared__ u32x4 sm_x[8][8][32];
+    u32 g_l = tid >> 3;
+    u32 q_l = tid & 7u;
+    const u32x4* Xv = (const u32x4*)X;
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        sm_x[m][q_l][g_l] = Xv[(u64)m * 256ull + (u64)g_l * 8ull + (u64)q_l];
+    }
+    barrier();
+
+    float bv[16];
+    int   bi[16];
+    #pragma unroll
+    for (int m = 0; m < 16; ++m) { bv[m] = -1e30f; bi[m] = 0; }
+
+    const f16x2 bias = {(f16)-1032.0f, (f16)-1032.0f};
+    for (int row = (int)(bid_x() * 8u + wid); row < N; row += 1280) {
+        const u32x4* wr = W + (u64)row * 64ull;
+        float sc = (float)S[(u64)row * 32ull + (u64)lid];
+        u32x4 v0 = wr[lid * 2u + 0u];
+        u32x4 v1 = wr[lid * 2u + 1u];
+        u32 words[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+        f16x2 wh[32];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            u32 u = words[i];
+            wh[i*4+0] = __builtin_bit_cast(f16x2, 0x64006400u | (u & 0xFu) | ((u & 0xF0u) << 12)) + bias;
+            wh[i*4+1] = __builtin_bit_cast(f16x2, 0x64006400u | ((u >> 8) & 0xFu) | ((u & 0xF000u) << 4)) + bias;
+            wh[i*4+2] = __builtin_bit_cast(f16x2, 0x64006400u | ((u >> 16) & 0xFu) | ((u & 0xF00000u) >> 4)) + bias;
+            wh[i*4+3] = __builtin_bit_cast(f16x2, 0x64006400u | ((u >> 24) & 0xFu) | ((u & 0xF0000000u) >> 12)) + bias;
+        }
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            float p = 0.0f;
+            #pragma unroll
+            for (int q = 0; q < 8; ++q) {
+                u32x4 xv = sm_x[m][q][lid];
+                int j = q * 4;
+                p = __builtin_amdgcn_fdot2(wh[j+0], __builtin_bit_cast(f16x2, xv.x), p, false);
+                p = __builtin_amdgcn_fdot2(wh[j+1], __builtin_bit_cast(f16x2, xv.y), p, false);
+                p = __builtin_amdgcn_fdot2(wh[j+2], __builtin_bit_cast(f16x2, xv.z), p, false);
+                p = __builtin_amdgcn_fdot2(wh[j+3], __builtin_bit_cast(f16x2, xv.w), p, false);
+            }
+            float s = wave32_sum(p * sc);
+            if (lid == 0u && s > bv[m]) { bv[m] = s; bi[m] = row; }
+        }
+        #pragma unroll
+        for (int m = 8; m < 16; ++m) {
+            float p = 0.0f;
+            const u32x4* xm = Xv + (u64)m * 256ull + (u64)lid * 8ull;
+            #pragma unroll
+            for (int q = 0; q < 8; ++q) {
+                u32x4 xv = xm[q];
+                int j = q * 4;
+                p = __builtin_amdgcn_fdot2(wh[j+0], __builtin_bit_cast(f16x2, xv.x), p, false);
+                p = __builtin_amdgcn_fdot2(wh[j+1], __builtin_bit_cast(f16x2, xv.y), p, false);
+                p = __builtin_amdgcn_fdot2(wh[j+2], __builtin_bit_cast(f16x2, xv.z), p, false);
+                p = __builtin_amdgcn_fdot2(wh[j+3], __builtin_bit_cast(f16x2, xv.w), p, false);
+            }
+            float s = wave32_sum(p * sc);
+            if (lid == 0u && s > bv[m]) { bv[m] = s; bi[m] = row; }
+        }
+    }
+
+    barrier();
+    float* sm_v = reinterpret_cast<float*>(&sm_x[0][0][0]);
+    int*   sm_i = reinterpret_cast<int*>(sm_v + 128);
+    if (lid == 0u) {
+        #pragma unroll
+        for (int m = 0; m < 16; ++m) { sm_v[m * 8 + wid] = bv[m]; sm_i[m * 8 + wid] = bi[m]; }
+    }
+    barrier();
+    if (tid < 16u) {
+        float best_v = sm_v[tid * 8 + 0];
+        int   best_i = sm_i[tid * 8 + 0];
+        #pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            float v = sm_v[tid * 8 + w];
+            if (v > best_v) { best_v = v; best_i = sm_i[tid * 8 + w]; }
+        }
+        part_v[(u64)tid * 160ull + (u64)bid_x()] = best_v;
+        part_i[(u64)tid * 160ull + (u64)bid_x()] = best_i;
+    }
+}
+
+extern "C" __global__ void moe_build_unique_m16(
+    const int* __restrict__ expert_ids, // [16, 8]
+    int* __restrict__ uniq_eids,        // [128]
+    u64* __restrict__ uniq_slots_lo,    // [128] (tokens 0..8)
+    u64* __restrict__ uniq_slots_hi     // [128] (tokens 8..16)
+) {
+    if (tid_x() != 0u) return;
+    int eids[128];
+    for (int i = 0; i < 128; i++) eids[i] = expert_ids[i];
+    int u_cnt = 0;
+    for (int t = 0; t < 16; t++) {
+        for (int k = 0; k < 8; k++) {
+            int e = eids[t * 8 + k];
+            int found = -1;
+            for (int u = 0; u < u_cnt; u++) {
+                if (uniq_eids[u] == e) { found = u; break; }
+            }
+            if (found < 0) {
+                found = u_cnt++;
+                uniq_eids[found] = e;
+                uniq_slots_lo[found] = 0xFFFFFFFFFFFFFFFFull;
+                uniq_slots_hi[found] = 0xFFFFFFFFFFFFFFFFull;
+            }
+            if (t < 8) {
+                u64 mask = ~(0xFFull << (t * 8));
+                uniq_slots_lo[found] = (uniq_slots_lo[found] & mask) | ((u64)k << (t * 8));
+            } else {
+                int th = t - 8;
+                u64 mask = ~(0xFFull << (th * 8));
+                uniq_slots_hi[found] = (uniq_slots_hi[found] & mask) | ((u64)k << (th * 8));
+            }
+        }
+    }
+    for (int u = u_cnt; u < 128; u++) {
+        uniq_eids[u] = -1;
+        uniq_slots_lo[u] = 0xFFFFFFFFFFFFFFFFull;
+        uniq_slots_hi[u] = 0xFFFFFFFFFFFFFFFFull;
+    }
+}
+
+extern "C" __global__ void moe_gu_silu_g3_dedup_m16(
+    const u32x4* __restrict__ Wg,
+    const f16*   __restrict__ Sg,
+    const u32x4* __restrict__ Wu,
+    const f16*   __restrict__ Su,
+    const int*   __restrict__ uniq_eids,
+    const u64*   __restrict__ uniq_slots_lo,
+    const u64*   __restrict__ uniq_slots_hi,
+    const f16x2* __restrict__ X_m16_h256,   // [16, 1024] f16x2
+    float*       __restrict__ Y_inter,      // [128, 512] f32
+    int N_inter, int K
+) {
+    u32 u_idx = bid_y();
+    int eid = uniq_eids[u_idx];
+    if (eid < 0) return;
+
+    int slots[16];
+    u32 mask = 0u;
+    u64 ps_lo = uniq_slots_lo[u_idx];
+    u64 ps_hi = uniq_slots_hi[u_idx];
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        u32 km = (u32)((ps_lo >> (m * 8)) & 0xFFull);
+        if (km < 8u) { slots[m] = m * 8 + (int)km; mask |= (1u << m); }
+        else { slots[m] = -1; }
+    }
+    #pragma unroll
+    for (int m = 8; m < 16; ++m) {
+        u32 km = (u32)((ps_hi >> ((m - 8) * 8)) & 0xFFull);
+        if (km < 8u) { slots[m] = m * 8 + (int)km; mask |= (1u << m); }
+        else { slots[m] = -1; }
+    }
+    if (mask == 0u) return;
+
+    u32 tid  = tid_x();
+    u32 wid  = tid >> 5;
+    u32 lid  = tid & 31u;
+    int row  = (int)(bid_x() * 8u + wid);
+    if (row >= N_inter) return;
+
+    u32 g    = lid >> 1;
+    u32 half = lid & 1u;
+    u64 row_off = ((u64)eid * (u64)N_inter + (u64)row) * 48ull;
+    u64 sc_off  = ((u64)eid * (u64)N_inter + (u64)row) * 16ull;
+
+    const f16x2 bias = {(f16)-516.0f, (f16)-516.0f};
+    float scg = (float)Sg[sc_off + g];
+    float scu = (float)Su[sc_off + g];
+
+    u32x4 glo = Wg[row_off + g * 3u + half];
+    const u32* ghp = (const u32*)(Wg + row_off + g * 3u + 2u) + half * 2u;
+    u32x4 ulo = Wu[row_off + g * 3u + half];
+    const u32* uhp = (const u32*)(Wu + row_off + g * 3u + 2u) + half * 2u;
+
+    u32 glw[4] = {glo.x, glo.y, glo.z, glo.w};
+    u32 ghw[2] = {ghp[0], ghp[1]};
+    u32 ulw[4] = {ulo.x, ulo.y, ulo.z, ulo.w};
+    u32 uhw[2] = {uhp[0], uhp[1]};
+
+    f16x2 wgh[32], wuh[32];
+    #pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        u32 gl = glw[w], ul = ulw[w];
+        u32 gh16 = (ghw[w >> 1] >> ((w & 1) * 16)) & 0xFFFFu;
+        u32 uh16 = (uhw[w >> 1] >> ((w & 1) * 16)) & 0xFFFFu;
+        #pragma unroll
+        for (int p = 0; p < 8; ++p) {
+            u32 g_lo = gl >> (p * 4);
+            u32 g_hi = gh16 >> (p * 2);
+            wgh[w * 8 + p] = __builtin_bit_cast(f16x2,
+                0x60016001u | ((g_lo & 3u) << 1) | ((g_hi & 1u) << 3)
+                            | ((g_lo & 12u) << 15) | ((g_hi & 2u) << 18)) + bias;
+            u32 u_lo = ul >> (p * 4);
+            u32 u_hi = uh16 >> (p * 2);
+            wuh[w * 8 + p] = __builtin_bit_cast(f16x2,
+                0x60016001u | ((u_lo & 3u) << 1) | ((u_hi & 1u) << 3)
+                            | ((u_lo & 12u) << 15) | ((u_hi & 2u) << 18)) + bias;
+        }
+    }
+
+    int x_off = (int)lid * 32;
+    #pragma unroll
+    for (int m = 0; m < 16; ++m) {
+        if (mask & (1u << m)) {
+            const f16x2* xm = X_m16_h256 + (u64)m * 1024ull + x_off;
+            float ag = 0.0f, au = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 32; ++j) {
+                f16x2 xv = xm[j];
+                ag = __builtin_amdgcn_fdot2(wgh[j], xv, ag, false);
+                au = __builtin_amdgcn_fdot2(wuh[j], xv, au, false);
+            }
+            float gv = wave32_sum(ag * scg);
+            float uv = wave32_sum(au * scu);
+            if (lid == 0u) {
+                float sg = gv / (1.0f + __builtin_expf(-gv));
+                Y_inter[(u64)slots[m] * (u64)N_inter + (u64)row] = sg * uv;
+            }
+        }
+    }
+}
+
+extern "C" __global__ void moe_gu_silu_g4_dedup_m16(
+    const u32x4* __restrict__ Wg,
+    const f16*   __restrict__ Sg,
+    const u32x4* __restrict__ Wu,
+    const f16*   __restrict__ Su,
+    const int*   __restrict__ uniq_eids,
+    const u64*   __restrict__ uniq_slots_lo,
+    const u64*   __restrict__ uniq_slots_hi,
+    const f16x2* __restrict__ X_m16_h256,
+    float*       __restrict__ Y_inter,
+    int N_inter, int K
+) {
+    u32 u_idx = bid_y();
+    int eid = uniq_eids[u_idx];
+    if (eid < 0) return;
+
+    int slots[16];
+    u32 mask = 0u;
+    u64 ps_lo = uniq_slots_lo[u_idx];
+    u64 ps_hi = uniq_slots_hi[u_idx];
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        u32 km = (u32)((ps_lo >> (m * 8)) & 0xFFull);
+        if (km < 8u) { slots[m] = m * 8 + (int)km; mask |= (1u << m); }
+        else { slots[m] = -1; }
+    }
+    #pragma unroll
+    for (int m = 8; m < 16; ++m) {
+        u32 km = (u32)((ps_hi >> ((m - 8) * 8)) & 0xFFull);
+        if (km < 8u) { slots[m] = m * 8 + (int)km; mask |= (1u << m); }
+        else { slots[m] = -1; }
+    }
+    if (mask == 0u) return;
+
+    u32 tid = tid_x();
+    u32 wid = tid >> 5;
+    u32 lid = tid & 31u;
+    int row = (int)(bid_x() * 8u + wid);
+    if (row >= N_inter) return;
+
+    u64 row_off = ((u64)eid * (u64)N_inter + (u64)row) * 64ull;
+    u64 sc_off  = ((u64)eid * (u64)N_inter + (u64)row) * 32ull;
+
+    const f16x2 bias = {(f16)-1032.0f, (f16)-1032.0f};
+    float scg = (float)Sg[sc_off + lid];
+    float scu = (float)Su[sc_off + lid];
+
+    u32x4 gv0 = Wg[row_off + lid * 2u + 0u];
+    u32x4 gv1 = Wg[row_off + lid * 2u + 1u];
+    u32x4 uv0 = Wu[row_off + lid * 2u + 0u];
+    u32x4 uv1 = Wu[row_off + lid * 2u + 1u];
+    u32 gw[8] = {gv0.x, gv0.y, gv0.z, gv0.w, gv1.x, gv1.y, gv1.z, gv1.w};
+    u32 uw[8] = {uv0.x, uv0.y, uv0.z, uv0.w, uv1.x, uv1.y, uv1.z, uv1.w};
+
+    f16x2 wgh[32], wuh[32];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        u32 g = gw[i];
+        wgh[i*4+0] = __builtin_bit_cast(f16x2, 0x64006400u | (g & 0xFu) | ((g & 0xF0u) << 12)) + bias;
+        wgh[i*4+1] = __builtin_bit_cast(f16x2, 0x64006400u | ((g >> 8) & 0xFu) | ((g & 0xF000u) << 4)) + bias;
+        wgh[i*4+2] = __builtin_bit_cast(f16x2, 0x64006400u | ((g >> 16) & 0xFu) | ((g & 0xF00000u) >> 4)) + bias;
+        wgh[i*4+3] = __builtin_bit_cast(f16x2, 0x64006400u | ((u32)(g >> 24) & 0xFu) | ((g & 0xF0000000u) >> 12)) + bias;
+        u32 u = uw[i];
+        wuh[i*4+0] = __builtin_bit_cast(f16x2, 0x64006400u | (u & 0xFu) | ((u & 0xF0u) << 12)) + bias;
+        wuh[i*4+1] = __builtin_bit_cast(f16x2, 0x64006400u | ((u >> 8) & 0xFu) | ((u & 0xF000u) << 4)) + bias;
+        wuh[i*4+2] = __builtin_bit_cast(f16x2, 0x64006400u | ((u >> 16) & 0xFu) | ((u & 0xF00000u) >> 4)) + bias;
+        wuh[i*4+3] = __builtin_bit_cast(f16x2, 0x64006400u | ((u32)(u >> 24) & 0xFu) | ((u & 0xF0000000u) >> 12)) + bias;
+    }
+
+    int x_off = (int)lid * 32;
+    #pragma unroll
+    for (int m = 0; m < 16; ++m) {
+        if (mask & (1u << m)) {
+            const f16x2* xm = X_m16_h256 + (u64)m * 1024ull + x_off;
+            float ag = 0.0f, au = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 32; ++j) {
+                f16x2 xv = xm[j];
+                ag = __builtin_amdgcn_fdot2(wgh[j], xv, ag, false);
+                au = __builtin_amdgcn_fdot2(wuh[j], xv, au, false);
+            }
+            float gv = wave32_sum(ag * scg);
+            float uv = wave32_sum(au * scu);
+            if (lid == 0u) {
+                float sg = gv / (1.0f + __builtin_expf(-gv));
+                Y_inter[(u64)slots[m] * (u64)N_inter + (u64)row] = sg * uv;
+            }
+        }
+    }
+}
+
+extern "C" __global__ void moe_dn_g3_dedup_m16(
+    const u32x4* __restrict__ Wd,
+    const f16*   __restrict__ Sd,
+    const int*   __restrict__ uniq_eids,
+    const u64*   __restrict__ uniq_slots_lo,
+    const u64*   __restrict__ uniq_slots_hi,
+    const float* __restrict__ top8_w,          // [128] f32
+    const f16x2* __restrict__ X_inter_h256,    // [128, 256] f16x2
+    float*       __restrict__ Y_out,           // [128, 2048] f32 (slot_out)
+    int N_hidden, int K_inter
+) {
+    u32 u_idx = bid_y();
+    int eid = uniq_eids[u_idx];
+    if (eid < 0) return;
+
+    int slots[16];
+    u32 mask = 0u;
+    u64 ps_lo = uniq_slots_lo[u_idx];
+    u64 ps_hi = uniq_slots_hi[u_idx];
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        u32 km = (u32)((ps_lo >> (m * 8)) & 0xFFull);
+        if (km < 8u) { slots[m] = m * 8 + (int)km; mask |= (1u << m); }
+        else { slots[m] = -1; }
+    }
+    #pragma unroll
+    for (int m = 8; m < 16; ++m) {
+        u32 km = (u32)((ps_hi >> ((m - 8) * 8)) & 0xFFull);
+        if (km < 8u) { slots[m] = m * 8 + (int)km; mask |= (1u << m); }
+        else { slots[m] = -1; }
+    }
+    if (mask == 0u) return;
+
+    u32 tid = tid_x();
+    u32 qw  = tid >> 2;
+    u32 lid = tid & 3u;
+    int row = (int)(bid_x() * 64u + qw);
+
+    __shared__ f16x2 sm_x[16][4][65]; // 16.6 KiB LDS -> high occupancy
+    u32 l_ld = tid >> 6;
+    u32 o_ld = tid & 63u;
+    #pragma unroll
+    for (int m = 0; m < 16; ++m) {
+        if (mask & (1u << m)) {
+            sm_x[m][l_ld][o_ld] = X_inter_h256[(u64)slots[m] * 256ull + (u64)tid];
+        }
+    }
+    barrier();
+    if (row >= N_hidden) return;
+
+    u64 sc_off = ((u64)eid * (u64)N_hidden + (u64)row) * 4ull;
+    const f16x2 bias = {(f16)-516.0f, (f16)-516.0f};
+    float sc = (float)Sd[sc_off + lid];
+
+    u64 tile_idx = (u64)eid * (u64)(N_hidden >> 6) + (u64)bid_x();
+    const u32x4* wt = Wd + tile_idx * 768ull;
+    u32x4 lo0 = wt[0u   + tid];
+    u32x4 lo1 = wt[256u + tid];
+    u32x4 hi  = wt[512u + tid];
+    u32 lw_a[8] = {lo0.x, lo0.y, lo0.z, lo0.w, lo1.x, lo1.y, lo1.z, lo1.w};
+    u32 hw_a[4] = {hi.x, hi.y, hi.z, hi.w};
+
+    float acc[16];
+    #pragma unroll
+    for (int m = 0; m < 16; ++m) acc[m] = 0.0f;
+
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        u32 lw = lw_a[w];
+        u32 hw16 = (hw_a[w >> 1] >> ((w & 1) * 16)) & 0xFFFFu;
+        int o0 = w * 8;
+        #pragma unroll
+        for (int p = 0; p < 8; ++p) {
+            u32 w_lo = lw >> (p * 4);
+            u32 w_hi = hw16 >> (p * 2);
+            f16x2 wd = __builtin_bit_cast(f16x2,
+                0x60016001u | ((w_lo & 3u) << 1) | ((w_hi & 1u) << 3)
+                            | ((w_lo & 12u) << 15) | ((w_hi & 2u) << 18)) + bias;
+            #pragma unroll
+            for (int m = 0; m < 16; ++m) {
+                if (mask & (1u << m)) {
+                    f16x2 xv = sm_x[m][lid][o0 + p];
+                    acc[m] = __builtin_amdgcn_fdot2(wd, xv, acc[m], false);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < 16; ++m) {
+        if (mask & (1u << m)) {
+            float s = g3_qwave4_sum(acc[m] * sc) * top8_w[slots[m]];
+            if (lid == 0u) Y_out[(u64)slots[m] * (u64)N_hidden + (u64)row] = s;
+        }
+    }
+}
+
+extern "C" __global__ void moe_dn_g4_dedup_m16(
+    const u32x4* __restrict__ Wd,
+    const f16*   __restrict__ Sd,
+    const int*   __restrict__ uniq_eids,
+    const u64*   __restrict__ uniq_slots_lo,
+    const u64*   __restrict__ uniq_slots_hi,
+    const float* __restrict__ top8_w,       // [128] f32
+    const f16x2* __restrict__ X_inter_h256, // [128, 256] f16x2
+    float*       __restrict__ Y_out,        // [128, 2048] f32 (slot_out)
+    int N_hidden, int K_inter
+) {
+    u32 u_idx = bid_y();
+    int eid = uniq_eids[u_idx];
+    if (eid < 0) return;
+
+    int slots[16];
+    u32 mask = 0u;
+    u64 ps_lo = uniq_slots_lo[u_idx];
+    u64 ps_hi = uniq_slots_hi[u_idx];
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        u32 km = (u32)((ps_lo >> (m * 8)) & 0xFFull);
+        if (km < 8u) { slots[m] = m * 8 + (int)km; mask |= (1u << m); }
+        else { slots[m] = -1; }
+    }
+    #pragma unroll
+    for (int m = 8; m < 16; ++m) {
+        u32 km = (u32)((ps_hi >> ((m - 8) * 8)) & 0xFFull);
+        if (km < 8u) { slots[m] = m * 8 + (int)km; mask |= (1u << m); }
+        else { slots[m] = -1; }
+    }
+    if (mask == 0u) return;
+
+    u32 tid = tid_x();
+    u32 qw  = tid >> 3;
+    u32 lid = tid & 7u;
+    int row = (int)(bid_x() * 32u + qw);
+    if (row >= N_hidden) return;
+
+    u64 row_off = ((u64)eid * (u64)N_hidden + (u64)row) * 16ull;
+    u64 sc_off  = ((u64)eid * (u64)N_hidden + (u64)row) * 8ull;
+
+    const f16x2 bias = {(f16)-1032.0f, (f16)-1032.0f};
+    float sc = (float)Sd[sc_off + lid];
+
+    u32x4 v0 = Wd[row_off + lid * 2u + 0u];
+    u32x4 v1 = Wd[row_off + lid * 2u + 1u];
+    u32 dw[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+
+    f16x2 wdh[32];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        u32 d = dw[i];
+        wdh[i*4+0] = __builtin_bit_cast(f16x2, 0x64006400u | (d & 0xFu) | ((d & 0xF0u) << 12)) + bias;
+        wdh[i*4+1] = __builtin_bit_cast(f16x2, 0x64006400u | ((d >> 8) & 0xFu) | ((d & 0xF000u) << 4)) + bias;
+        wdh[i*4+2] = __builtin_bit_cast(f16x2, 0x64006400u | ((d >> 16) & 0xFu) | ((d & 0xF00000u) >> 4)) + bias;
+        wdh[i*4+3] = __builtin_bit_cast(f16x2, 0x64006400u | ((u32)(d >> 24) & 0xFu) | ((d & 0xF0000000u) >> 12)) + bias;
+    }
+
+    int x_off = (int)lid * 32;
+    #pragma unroll
+    for (int m = 0; m < 16; ++m) {
+        if (mask & (1u << m)) {
+            const f16x2* xm = X_inter_h256 + (u64)slots[m] * 256ull + x_off;
+            float ad = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 32; ++j) ad = __builtin_amdgcn_fdot2(wdh[j], xm[j], ad, false);
+            float sv = g4_qwave8_sum(ad * sc) * top8_w[slots[m]];
+            if (lid == 0u) Y_out[(u64)slots[m] * (u64)N_hidden + (u64)row] = sv;
+        }
+    }
+}

@@ -16,8 +16,13 @@ use hip::dflash::DFlash2Hip;
 use hip::mtp::MtpHip;
 use hip::ple::PleLayer1;
 use hip::engine::Qwen4HipEngine;
-use hip::fast_ops::{commit_m4, commit_m5, commit_m8, prefill_tokens_fast, prefill_tokens_fast_all, prefill_tokens_fast_df, step_tokens_m4, step_tokens_m5, step_tokens_m8, FastWorkspace};
+use hip::fast_ops::{
+    commit_m4, commit_m5, commit_m8, prefill_tokens_fast, prefill_tokens_fast_all,
+    prefill_tokens_fast_df, prefill_tokens_range_all, step_slots_batched_m4, step_tokens_m4,
+    step_tokens_m5, step_tokens_m8, BatchedSlotInput, FastWorkspace,
+};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 static USE_M5: AtomicBool = AtomicBool::new(false);
 static USE_M8: AtomicBool = AtomicBool::new(false);
 use hip::weights::Q4hPack;
@@ -429,6 +434,7 @@ fn swap_mounted_slot(
     std::mem::swap(&mut ws.m4_graph, &mut incoming.m4_graph);
     std::mem::swap(&mut ws.m4_graph_ctx, &mut incoming.m4_graph_ctx);
     std::mem::swap(&mut ws.commit_graphs, &mut incoming.commit_graphs);
+    ws.snap_ptrs_init = false;
     if let Some(m) = mtp.as_mut() {
         if let Some(kc) = incoming.mtp_k_cache.as_mut() { std::mem::swap(&mut m.k_cache, kc); }
         if let Some(vc) = incoming.mtp_v_cache.as_mut() { std::mem::swap(&mut m.v_cache, vc); }
@@ -452,20 +458,166 @@ enum StreamEv {
 struct IncomingReq {
     creq: hip::openai::ChatRequest,
     tx: std::sync::mpsc::Sender<StreamEv>,
+    cancelled: Arc<AtomicBool>,
+}
+
+struct PrefillJob {
+    creq: hip::openai::ChatRequest,
+    tx: std::sync::mpsc::Sender<StreamEv>,
+    cancelled: Arc<AtomicBool>,
+    ids: Vec<u32>,
+    offset: usize,
+    cached_prefix_toks: usize,
+    prefill_s: f64,
 }
 
 struct ActiveSlot {
     creq: hip::openai::ChatRequest,
     tx: std::sync::mpsc::Sender<StreamEv>,
+    cancelled: Arc<AtomicBool>,
     cur: u32,
     out_ids: Vec<u32>,
     emitted_bytes: usize,
     prefill_toks: usize,
+    cached_prefix_toks: usize,
     prefill_s: f64,
     t0: Instant,
     oob_hits: usize,
     spec_rounds: usize,
     spec_accepted: usize,
+}
+
+const PREFIX_RUNGS: [usize; 6] = [1024, 2048, 3072, 4096, 6144, 8192];
+const SERVE_PF_CHUNK: usize = 1024;
+
+struct PrefixRungEntry {
+    rung_len: usize,
+    tokens: Vec<u32>,
+    gdn_conv: Vec<hip::GpuBuf<f32>>,
+    gdn_temporal: Vec<hip::GpuBuf<u16>>,
+    qsa_k: Vec<hip::GpuBuf<u16>>,
+    qsa_v: Vec<hip::GpuBuf<u16>>,
+    mtp_k: Option<hip::GpuBuf<u16>>,
+    mtp_v: Option<hip::GpuBuf<u16>>,
+    ple_conv: Option<hip::GpuBuf<f32>>,
+    ple_prev2: [i64; 2],
+}
+
+impl PrefixRungEntry {
+    fn alloc(rung_len: usize, has_mtp: bool, has_ple: bool) -> Self {
+        let kv_elems = rung_len * hip::engine::QSA_KV_HEADS * hip::engine::QSA_HEAD_DIM;
+        let mut gdn_conv = Vec::with_capacity(30);
+        let mut gdn_temporal = Vec::with_capacity(30);
+        for _ in 0..30 {
+            gdn_conv.push(hip::GpuBuf::<f32>::alloc(8192 * 3));
+            gdn_temporal.push(hip::GpuBuf::<u16>::alloc(
+                hip::engine::GDN_V_HEADS * hip::engine::GDN_HEAD_DIM * hip::engine::GDN_HEAD_DIM,
+            ));
+        }
+        let mut qsa_k = Vec::with_capacity(10);
+        let mut qsa_v = Vec::with_capacity(10);
+        for _ in 0..10 {
+            qsa_k.push(hip::GpuBuf::<u16>::alloc(kv_elems));
+            qsa_v.push(hip::GpuBuf::<u16>::alloc(kv_elems));
+        }
+        Self {
+            rung_len,
+            tokens: Vec::new(),
+            gdn_conv,
+            gdn_temporal,
+            qsa_k,
+            qsa_v,
+            mtp_k: if has_mtp { Some(hip::GpuBuf::<u16>::alloc(kv_elems)) } else { None },
+            mtp_v: if has_mtp { Some(hip::GpuBuf::<u16>::alloc(kv_elems)) } else { None },
+            ple_conv: if has_ple { Some(hip::GpuBuf::<f32>::alloc(8192 * 9)) } else { None },
+            ple_prev2: [248044, 248044],
+        }
+    }
+
+    unsafe fn capture_from_mounted(
+        &mut self,
+        ids_prefix: &[u32],
+        engine: &Qwen4HipEngine,
+        mtp: &Option<MtpHip>,
+    ) {
+        debug_assert_eq!(ids_prefix.len(), self.rung_len);
+        let kv_bytes = self.rung_len * hip::engine::QSA_KV_HEADS * hip::engine::QSA_HEAD_DIM * 2;
+        for g in 0..30 {
+            engine.stream.memcpy_d2d_async(
+                self.gdn_conv[g].as_ptr(),
+                engine.slot.gdn_conv[g].as_ptr(),
+                8192 * 3 * 4,
+            );
+            engine.stream.memcpy_d2d_async(
+                self.gdn_temporal[g].as_ptr(),
+                engine.slot.gdn_temporal[g].as_ptr(),
+                hip::engine::GDN_V_HEADS * hip::engine::GDN_HEAD_DIM * hip::engine::GDN_HEAD_DIM * 2,
+            );
+        }
+        for q in 0..10 {
+            engine.stream.memcpy_d2d_async(
+                self.qsa_k[q].as_ptr(),
+                engine.slot.qsa_k[q].as_ptr(),
+                kv_bytes,
+            );
+            engine.stream.memcpy_d2d_async(
+                self.qsa_v[q].as_ptr(),
+                engine.slot.qsa_v[q].as_ptr(),
+                kv_bytes,
+            );
+        }
+        if let (Some(m), Some(mk), Some(mv)) = (mtp.as_ref(), self.mtp_k.as_ref(), self.mtp_v.as_ref()) {
+            engine.stream.memcpy_d2d_async(mk.as_ptr(), m.k_cache.as_ptr(), kv_bytes);
+            engine.stream.memcpy_d2d_async(mv.as_ptr(), m.v_cache.as_ptr(), kv_bytes);
+        }
+        if let (Some(ple), Some(pc)) = (engine.ple.as_ref(), self.ple_conv.as_ref()) {
+            engine.stream.memcpy_d2d_async(pc.as_ptr(), ple.conv_state.as_ptr(), 8192 * 9 * 4);
+            self.ple_prev2 = ple.prev2;
+        }
+        self.tokens.clear();
+        self.tokens.extend_from_slice(ids_prefix);
+    }
+
+    unsafe fn restore_into_mounted(
+        &self,
+        engine: &mut Qwen4HipEngine,
+        mtp: &mut Option<MtpHip>,
+    ) {
+        let kv_bytes = self.rung_len * hip::engine::QSA_KV_HEADS * hip::engine::QSA_HEAD_DIM * 2;
+        for g in 0..30 {
+            engine.stream.memcpy_d2d_async(
+                engine.slot.gdn_conv[g].as_ptr(),
+                self.gdn_conv[g].as_ptr(),
+                8192 * 3 * 4,
+            );
+            engine.stream.memcpy_d2d_async(
+                engine.slot.gdn_temporal[g].as_ptr(),
+                self.gdn_temporal[g].as_ptr(),
+                hip::engine::GDN_V_HEADS * hip::engine::GDN_HEAD_DIM * hip::engine::GDN_HEAD_DIM * 2,
+            );
+        }
+        for q in 0..10 {
+            engine.stream.memcpy_d2d_async(
+                engine.slot.qsa_k[q].as_ptr(),
+                self.qsa_k[q].as_ptr(),
+                kv_bytes,
+            );
+            engine.stream.memcpy_d2d_async(
+                engine.slot.qsa_v[q].as_ptr(),
+                self.qsa_v[q].as_ptr(),
+                kv_bytes,
+            );
+        }
+        if let (Some(m), Some(mk), Some(mv)) = (mtp.as_mut(), self.mtp_k.as_ref(), self.mtp_v.as_ref()) {
+            engine.stream.memcpy_d2d_async(m.k_cache.as_ptr(), mk.as_ptr(), kv_bytes);
+            engine.stream.memcpy_d2d_async(m.v_cache.as_ptr(), mv.as_ptr(), kv_bytes);
+        }
+        if let (Some(ple), Some(pc)) = (engine.ple.as_mut(), self.ple_conv.as_ref()) {
+            engine.stream.memcpy_d2d_async(ple.conv_state.as_ptr(), pc.as_ptr(), 8192 * 9 * 4);
+            ple.prev2 = self.ple_prev2;
+        }
+        engine.slot.pos = self.rung_len;
+    }
 }
 
 fn serve_http(
@@ -485,26 +637,39 @@ fn serve_http(
     let max_seq = engine.slot.max_seq;
     let t_alloc = Instant::now();
     let mut gpu_slots: Vec<Option<SlotGpuState>> = Vec::with_capacity(n_slots);
-    gpu_slots.push(None); // slot 0 is already mounted in engine/ws/mtp
+    gpu_slots.push(None); // slot 0 is initially mounted in engine/ws/mtp
     for _ in 1..n_slots {
         gpu_slots.push(Some(SlotGpuState::alloc(max_seq, mtp.is_some(), engine.ple.is_some())));
     }
+    // Lightweight parked carrier so all active slots can be unmounted simultaneously for Cross-Slot Batched M=8/M=16 decode
+    let mut parked_state: Option<SlotGpuState> = Some(SlotGpuState::alloc(16, mtp.is_some(), engine.ple.is_some()));
+    let mut prefix_rungs: Vec<PrefixRungEntry> = PREFIX_RUNGS
+        .iter()
+        .filter(|&&r| r + 32 <= max_seq)
+        .map(|&r| PrefixRungEntry::alloc(r, mtp.is_some(), engine.ple.is_some()))
+        .collect();
     let mut current_slot = 0usize;
+    let mut prefilling: Vec<Option<PrefillJob>> = (0..n_slots).map(|_| None).collect();
     let mut active: Vec<Option<ActiveSlot>> = (0..n_slots).map(|_| None).collect();
+    let mut pf_rr = 0usize;
     if n_slots > 1 {
-        eprintln!("[qwen4-hip] Allocated {n_slots} concurrent slots x {max_seq} max_seq in {:.2}s", t_alloc.elapsed().as_secs_f64());
+        eprintln!(
+            "[qwen4-hip] Allocated {n_slots} concurrent slots x {max_seq} max_seq + {} GPU prefix-cache rungs in {:.2}s",
+            prefix_rungs.len(),
+            t_alloc.elapsed().as_secs_f64()
+        );
     }
 
     let listener = TcpListener::bind(("0.0.0.0", port)).expect("bind failed");
     println!(
-        "[qwen4-hip] BRANE OpenAI+MCP Tools HTTP server listening on 0.0.0.0:{port} (slots={n_slots}, max_seq={max_seq}, mtp={}, dflash2={})",
+        "[qwen4-hip] BRANE OpenAI+MCP Tools HTTP server listening on 0.0.0.0:{port} (slots={n_slots}, max_seq={max_seq}, mtp={}, dflash2={}, cross_slot_batch=true)",
         use_spec && mtp.is_some(),
         use_spec && dflash.is_some()
     );
 
     let (req_tx, req_rx) = mpsc::channel::<IncomingReq>();
     let health_json = format!(
-        "{{\"status\":\"ok\",\"engine\":\"brane-qwen4-hip\",\"tools\":true,\"slots\":{n_slots},\"max_seq\":{max_seq}}}"
+        "{{\"status\":\"ok\",\"engine\":\"brane-qwen4-hip\",\"tools\":true,\"slots\":{n_slots},\"max_seq\":{max_seq},\"cross_slot_batch\":true}}"
     );
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
@@ -540,12 +705,36 @@ fn serve_http(
                 let is_stream = creq.stream;
                 let has_tools = creq.has_tools;
                 let model = creq.model.clone();
+                let cancelled = Arc::new(AtomicBool::new(false));
+                // Zero-CPU kernel read watcher: wakes immediately on client FIN/RST timeout disconnect
+                if let Ok(mut s_watch) = s.try_clone() {
+                    let _ = s_watch.set_read_timeout(None);
+                    let c_flag = Arc::clone(&cancelled);
+                    std::thread::spawn(move || {
+                        let mut b = [0u8; 1];
+                        let _ = s_watch.read(&mut b);
+                        c_flag.store(true, Ordering::Relaxed);
+                    });
+                }
+
                 let (ev_tx, ev_rx) = mpsc::channel::<StreamEv>();
-                if tx_req.send(IncomingReq { creq, tx: ev_tx }).is_err() { return; }
+                if tx_req
+                    .send(IncomingReq {
+                        creq,
+                        tx: ev_tx,
+                        cancelled: Arc::clone(&cancelled),
+                    })
+                    .is_err()
+                {
+                    return;
+                }
 
                 let live_sse = is_stream && !has_tools;
                 if live_sse {
-                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
+                    if s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n").is_err() {
+                        cancelled.store(true, Ordering::Relaxed);
+                        return;
+                    }
                     let _ = s.flush();
                 }
                 let mut sent_role = false;
@@ -558,7 +747,10 @@ fn serve_http(
                                     "data: {{\"id\":\"brane-1\",\"object\":\"chat.completion.chunk\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{{role_part}\"content\":\"{}\"}},\"finish_reason\":null}}]}}\n\n",
                                     json_esc(&model), json_esc(&delta)
                                 );
-                                if s.write_all(ev_s.as_bytes()).is_err() { return; }
+                                if s.write_all(ev_s.as_bytes()).is_err() {
+                                    cancelled.store(true, Ordering::Relaxed);
+                                    return;
+                                }
                                 let _ = s.flush();
                             }
                         }
@@ -614,6 +806,7 @@ fn serve_http(
                                 let http = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}", resp.len());
                                 let _ = s.write_all(http.as_bytes());
                             }
+                            let _ = s.shutdown(std::net::Shutdown::Both);
                             break;
                         }
                     }
@@ -622,8 +815,19 @@ fn serve_http(
         }
     });
 
-    let mount = |target: usize, current: &mut usize, gpu_slots: &mut [Option<SlotGpuState>], engine: &mut Qwen4HipEngine, ws: &mut FastWorkspace, mtp: &mut Option<MtpHip>| {
-        if target != *current {
+    let mount = |target: usize,
+                 current: &mut usize,
+                 parked: &mut Option<SlotGpuState>,
+                 gpu_slots: &mut [Option<SlotGpuState>],
+                 engine: &mut Qwen4HipEngine,
+                 ws: &mut FastWorkspace,
+                 mtp: &mut Option<MtpHip>| {
+        if *current == usize::MAX {
+            let incoming = gpu_slots[target].take().unwrap();
+            let outgoing = swap_mounted_slot(engine, ws, mtp, incoming);
+            *parked = Some(outgoing);
+            *current = target;
+        } else if target != *current {
             let incoming = gpu_slots[target].take().unwrap();
             let outgoing = swap_mounted_slot(engine, ws, mtp, incoming);
             gpu_slots[*current] = Some(outgoing);
@@ -631,18 +835,65 @@ fn serve_http(
         }
     };
 
-    // Main GPU concurrent round-robin scheduler across all `n_slots`
+    let unmount_all = |current: &mut usize,
+                       parked: &mut Option<SlotGpuState>,
+                       gpu_slots: &mut [Option<SlotGpuState>],
+                       engine: &mut Qwen4HipEngine,
+                       ws: &mut FastWorkspace,
+                       mtp: &mut Option<MtpHip>| {
+        if *current != usize::MAX {
+            let incoming = parked.take().unwrap();
+            let outgoing = swap_mounted_slot(engine, ws, mtp, incoming);
+            gpu_slots[*current] = Some(outgoing);
+            *current = usize::MAX;
+        }
+    };
+
+    // Main GPU concurrent scheduler: Dead-client drop + GPU Prefix Snapshot + Chunked Prefill Interleaving + Cross-Slot Batched M=8/M=16 Decode
     loop {
-        // 1. Admit waiting requests into any idle slots
+        // 0. Drop any cancelled prefilling/decoding jobs immediately
+        for sidx in 0..n_slots {
+            if let Some(pf) = &prefilling[sidx] {
+                if pf.cancelled.load(Ordering::Relaxed) {
+                    eprintln!("[serve slot={sidx}] dropped cancelled prefill at {}/{} tok", pf.offset, pf.ids.len());
+                    prefilling[sidx] = None;
+                }
+            }
+            if let Some(ac) = &active[sidx] {
+                if ac.cancelled.load(Ordering::Relaxed) {
+                    eprintln!("[serve slot={sidx}] dropped cancelled stream at {} gen tok", ac.out_ids.len());
+                    active[sidx] = None;
+                }
+            }
+        }
+
+        // 1. Admit waiting requests into idle slots (restoring GPU prefix snapshot if matched!)
         loop {
-            let Some(idle_idx) = active.iter().position(|a| a.is_none()) else { break };
-            let any_active = active.iter().any(|a| a.is_some());
-            let incoming = if any_active {
-                match req_rx.try_recv() { Ok(r) => r, Err(_) => break }
-            } else {
-                match req_rx.recv() { Ok(r) => r, Err(_) => return }
+            let Some(idle_idx) = (0..n_slots).find(|&i| active[i].is_none() && prefilling[i].is_none()) else {
+                break;
             };
-            mount(idle_idx, &mut current_slot, &mut gpu_slots, engine, ws, mtp);
+            let any_busy = (0..n_slots).any(|i| active[i].is_some() || prefilling[i].is_some());
+            let incoming = if any_busy {
+                match req_rx.try_recv() {
+                    Ok(r) => r,
+                    Err(_) => break,
+                }
+            } else {
+                match req_rx.recv() {
+                    Ok(r) => {
+                        // Coalesce concurrent multi-shard burst arriving over LAN/Tailscale (~1-3 ms jitter)
+                        std::thread::sleep(std::time::Duration::from_millis(4));
+                        r
+                    }
+                    Err(_) => return,
+                }
+            };
+            if incoming.cancelled.load(Ordering::Relaxed) {
+                eprintln!("[serve] skipped already-disconnected queued request before prefill");
+                continue;
+            }
+
+            mount(idle_idx, &mut current_slot, &mut parked_state, &mut gpu_slots, engine, ws, mtp);
             engine.slot.reset();
             if let Some(ple) = engine.ple.as_mut() { ple.reset(); }
             if let Some(m) = mtp.as_mut() { m.reset(); }
@@ -654,139 +905,432 @@ fn serve_http(
                 format!("<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")
             };
             let ids = tok.encode(&formatted).unwrap_or_else(|_| vec![248045]);
-            let t_pf = Instant::now();
-            let cur = unsafe { prefill_tokens_fast_all(engine, ws, &ids, None, if use_spec { mtp.as_mut() } else { None }) };
-            let prefill_s = t_pf.elapsed().as_secs_f64();
             if let Some(m) = mtp.as_mut() {
                 let prompt_oob = ids.iter().filter(|&&t| t >= 81920 && t < 248000).count();
                 m.use_shortlist = prompt_oob < 2;
             }
-            let mut slot_req = ActiveSlot {
+
+            // Check GPU Prefix Snapshot rungs from largest (4096) down to smallest (1024)
+            let mut matched_offset = 0usize;
+            for entry in prefix_rungs.iter().rev() {
+                let r = entry.rung_len;
+                if entry.tokens.len() == r && ids.len() >= r + 16 && ids[..r] == entry.tokens[..] {
+                    let t_rst = Instant::now();
+                    unsafe { entry.restore_into_mounted(engine, mtp); }
+                    engine.stream.sync();
+                    matched_offset = r;
+                    let _ = t_rst;
+                    break;
+                }
+            }
+
+            prefilling[idle_idx] = Some(PrefillJob {
                 creq: incoming.creq,
                 tx: incoming.tx,
-                cur,
-                out_ids: Vec::with_capacity(256),
-                emitted_bytes: 0,
-                prefill_toks: ids.len(),
-                prefill_s,
-                t0: Instant::now(),
-                oob_hits: 0,
-                spec_rounds: 0,
-                spec_accepted: 0,
-            };
-            if slot_req.cur == EOS_IM_END || slot_req.cur == EOS_EOT || slot_req.creq.max_tokens == 0 {
-                let _ = slot_req.tx.send(StreamEv::Done { full_text: String::new(), prefill_toks: slot_req.prefill_toks, gen_toks: 0 });
+                cancelled: incoming.cancelled,
+                ids,
+                offset: matched_offset,
+                cached_prefix_toks: matched_offset,
+                prefill_s: 0.0,
+            });
+        }
+
+        // 2. Interleaved Chunked Prefill:
+        //    - When no decode slots are active (cold multi-shard wave), keep advancing the SAME leading slot
+        //      until it finishes so it populates all shared PrefixRungs (1024..8192) FIRST, and latecomer slots
+        //      at offset == 0 dynamically restore the newly populated rungs in ~1ms instead of duplicating prefill!
+        //    - When decode slots ARE active, advance at most ONE 1024-tok prefill chunk per tick so decode never stalls!
+        let has_active_decode = active.iter().any(|a| a.is_some());
+        let pf_chunk_size = if has_active_decode { SERVE_PF_CHUNK } else { hip::fast_ops::PREFILL_MAX_CHUNK };
+        // Prefer continuing a slot that already has offset > 0 when !has_active_decode (leader-first rung warmup!)
+        let start_search = if !has_active_decode {
+            (0..n_slots)
+                .find(|&i| prefilling[i].as_ref().map(|j| j.offset > 0).unwrap_or(false))
+                .unwrap_or(pf_rr)
+        } else {
+            pf_rr
+        };
+        for step_off in 0..n_slots {
+            let sidx = (start_search + step_off) % n_slots;
+            let Some(mut job) = prefilling[sidx].take() else { continue };
+            if has_active_decode {
+                pf_rr = (sidx + 1) % n_slots;
             } else {
-                slot_req.out_ids.push(slot_req.cur);
-                let full = tok.decode(&slot_req.out_ids);
-                if !full.is_empty() && !full.contains('\u{FFFD}') {
-                    slot_req.emitted_bytes = full.len();
-                    let _ = slot_req.tx.send(StreamEv::Delta(full));
+                pf_rr = sidx;
+            }
+            if job.cancelled.load(Ordering::Relaxed) {
+                break;
+            }
+            mount(sidx, &mut current_slot, &mut parked_state, &mut gpu_slots, engine, ws, mtp);
+
+            let total = job.ids.len();
+            // Dynamic relay teleport: if any peer slot in this wave just populated a higher matching GPU Prefix Snapshot rung, jump directly to it in ~1ms!
+            for entry in prefix_rungs.iter().rev() {
+                let r = entry.rung_len;
+                if r > job.offset && entry.tokens.len() == r && total >= r + 16 && job.ids[..r] == entry.tokens[..] {
+                    unsafe { entry.restore_into_mounted(engine, mtp); }
+                    engine.stream.sync();
+                    job.offset = r;
+                    job.cached_prefix_toks = r;
+                    break;
                 }
-                if slot_req.out_ids.len() >= slot_req.creq.max_tokens {
-                    let full_text = tok.decode(&slot_req.out_ids);
-                    let _ = slot_req.tx.send(StreamEv::Done { full_text, prefill_toks: slot_req.prefill_toks, gen_toks: slot_req.out_ids.len() });
+            }
+            // Stop at exact prefix-cache rung boundary (1024/2048/3072/4096) if an unpopulated/different rung lies inside this chunk
+            let mut next_end = (job.offset + pf_chunk_size).min(total);
+            for entry in &prefix_rungs {
+                let r = entry.rung_len;
+                if r > job.offset && r <= next_end && r + 32 <= total {
+                    if entry.tokens.len() != r || entry.tokens[..] != job.ids[..r] {
+                        next_end = r;
+                        break;
+                    }
+                }
+            }
+
+            let t_pf = Instant::now();
+            let cur = unsafe {
+                prefill_tokens_range_all(
+                    engine,
+                    ws,
+                    &job.ids,
+                    job.offset,
+                    next_end,
+                    None,
+                    if use_spec { mtp.as_mut() } else { None },
+                )
+            };
+            job.prefill_s += t_pf.elapsed().as_secs_f64();
+            job.offset = next_end;
+
+            // Capture GPU Prefix Snapshot if we just landed on a rung boundary!
+            if job.offset + 32 <= total {
+                if let Some(entry) = prefix_rungs.iter_mut().find(|e| e.rung_len == job.offset) {
+                    if entry.tokens.len() != job.offset || entry.tokens[..] != job.ids[..job.offset] {
+                        unsafe { entry.capture_from_mounted(&job.ids[..job.offset], engine, mtp); }
+                        engine.stream.sync();
+                    }
+                }
+            }
+
+            if job.offset >= total {
+                let mut slot_req = ActiveSlot {
+                    creq: job.creq,
+                    tx: job.tx,
+                    cancelled: job.cancelled,
+                    cur,
+                    out_ids: Vec::with_capacity(256),
+                    emitted_bytes: 0,
+                    prefill_toks: total,
+                    cached_prefix_toks: job.cached_prefix_toks,
+                    prefill_s: job.prefill_s,
+                    t0: Instant::now(),
+                    oob_hits: 0,
+                    spec_rounds: 0,
+                    spec_accepted: 0,
+                };
+                if slot_req.cur == EOS_IM_END || slot_req.cur == EOS_EOT || slot_req.creq.max_tokens == 0 {
+                    let _ = slot_req.tx.send(StreamEv::Done {
+                        full_text: String::new(),
+                        prefill_toks: slot_req.prefill_toks,
+                        gen_toks: 0,
+                    });
                 } else {
-                    active[idle_idx] = Some(slot_req);
+                    slot_req.out_ids.push(slot_req.cur);
+                    let full = tok.decode(&slot_req.out_ids);
+                    if !full.is_empty() && !full.contains('\u{FFFD}') {
+                        slot_req.emitted_bytes = full.len();
+                        if slot_req.tx.send(StreamEv::Delta(full)).is_err() {
+                            break;
+                        }
+                    }
+                    if slot_req.out_ids.len() >= slot_req.creq.max_tokens {
+                        let full_text = tok.decode(&slot_req.out_ids);
+                        let _ = slot_req.tx.send(StreamEv::Done {
+                            full_text,
+                            prefill_toks: slot_req.prefill_toks,
+                            gen_toks: slot_req.out_ids.len(),
+                        });
+                    } else {
+                        active[sidx] = Some(slot_req);
+                    }
                 }
+            } else {
+                prefilling[sidx] = Some(job);
+            }
+            // Only advance 1 prefill chunk per tick when decode slots are active so decode stays smooth!
+            if has_active_decode {
+                break;
             }
         }
 
-        // 2. Advance every active slot by 1 MTP speculative round (~22 ms, 1-4 tokens)
-        for sidx in 0..n_slots {
-            let mut req = match active[sidx].take() { Some(r) => r, None => continue };
-            mount(sidx, &mut current_slot, &mut gpu_slots, engine, ws, mtp);
+        // 3. Advance all active decoding slots:
+        //    - >= 2 spec-eligible slots: Cross-Slot Batched M=8 (2 slots) or M=16 (3-4 slots) single-weight-pass MTP verify!
+        //    - 1 slot (or non-spec fallback): HipGraphExec M=4 single-slot fast path.
+        let active_indices: Vec<usize> = (0..n_slots).filter(|&i| active[i].is_some()).collect();
+        if active_indices.is_empty() {
+            continue;
+        }
 
-            let mut finished = false;
-            if use_spec && mtp.is_some() && engine.slot.pos + 4 <= engine.slot.max_seq {
-                let start_pos = engine.slot.pos;
-                let d3 = {
-                    let m = mtp.as_mut().unwrap();
-                    unsafe { m.draft_3(engine, &ws.fk, req.cur, start_pos) }
-                };
-                let cand = [req.cur, d3[0], d3[1], d3[2]];
-                let verify = unsafe { step_tokens_m4(engine, ws, &cand, None) };
-                let mut n_acc = 1usize;
-                let mut next_tok = verify[0];
-                for k in 0..3 {
-                    if verify[k] == cand[k + 1] {
-                        n_acc += 1;
-                        next_tok = verify[k + 1];
+        for chunk in active_indices.chunks(4) {
+            // Check if all slots in `chunk` (len >= 2) are spec-eligible
+            let can_cross_batch = chunk.len() >= 2 && use_spec && mtp.is_some() && {
+                chunk.iter().all(|&sidx| {
+                    let pos = if current_slot == sidx {
+                        engine.slot.pos
                     } else {
-                        break;
-                    }
+                        gpu_slots[sidx].as_ref().unwrap().slot.pos
+                    };
+                    pos + 4 <= max_seq
+                })
+            };
+
+            if can_cross_batch {
+                // 3a. Draft 3 tokens per slot using each slot's mounted MTP cache (~1.8 ms/slot)
+                let mut cands: Vec<[u32; 4]> = Vec::with_capacity(chunk.len());
+                for &sidx in chunk {
+                    let cur_tok = active[sidx].as_ref().unwrap().cur;
+                    mount(sidx, &mut current_slot, &mut parked_state, &mut gpu_slots, engine, ws, mtp);
+                    let start_pos = engine.slot.pos;
+                    let d3 = unsafe { mtp.as_mut().unwrap().draft_3(engine, &ws.fk, cur_tok, start_pos) };
+                    cands.push([cur_tok, d3[0], d3[1], d3[2]]);
                 }
-                unsafe { commit_m4(engine, ws, n_acc); }
-                if let Some(ple) = engine.ple.as_mut() { unsafe { ple.rollback_and_replay(&engine.stream, n_acc, &cand); } }
-                if let Some(m) = mtp.as_mut() {
-                    if next_tok >= 81920 && next_tok < 248000 {
-                        req.oob_hits += 1;
-                        if req.oob_hits >= 2 { m.use_shortlist = false; }
-                    } else if n_acc >= 2 {
-                        req.oob_hits = 0;
-                    }
-                    unsafe {
-                        if n_acc == 4 {
-                            let m2 = (ws.h_stream.as_ptr() as *const f32).add(2 * hip::engine::HC_DIM) as *const std::ffi::c_void;
-                            m.kv_step(engine, m2, cand[3], start_pos + 2);
+
+                // 3b. Unmount all slots into `gpu_slots`, take the `chunk` states, and verify ALL 2..=4 slots in ONE weight pass!
+                unmount_all(&mut current_slot, &mut parked_state, &mut gpu_slots, engine, ws, mtp);
+                let mut taken_states: Vec<SlotGpuState> = chunk
+                    .iter()
+                    .map(|&sidx| gpu_slots[sidx].take().unwrap())
+                    .collect();
+
+                let outcomes = {
+                    let mut inputs: Vec<BatchedSlotInput<'_>> = taken_states
+                        .iter_mut()
+                        .enumerate()
+                        .map(|(b, st)| BatchedSlotInput {
+                            slot: &mut st.slot,
+                            ple_conv: st.ple_conv_state.as_mut(),
+                            ple_prev2: &mut st.ple_prev2,
+                            cand: cands[b],
+                        })
+                        .collect();
+                    unsafe { step_slots_batched_m4(engine, ws, &mut inputs) }
+                };
+
+                for (&sidx, st) in chunk.iter().zip(taken_states.into_iter()) {
+                    gpu_slots[sidx] = Some(st);
+                }
+
+                // 3c. Update each slot's MTP drafter from ws.h_stream[(b * 4 + ...) * HC_DIM] and stream tokens!
+                for (b, &sidx) in chunk.iter().enumerate() {
+                    let mut req = match active[sidx].take() {
+                        Some(r) => r,
+                        None => continue,
+                    };
+                    let out = outcomes[b];
+                    let cand = cands[b];
+                    let row_off = b * 4;
+
+                    mount(sidx, &mut current_slot, &mut parked_state, &mut gpu_slots, engine, ws, mtp);
+                    if let Some(m) = mtp.as_mut() {
+                        if out.next_tok >= 81920 && out.next_tok < 248000 {
+                            req.oob_hits += 1;
+                            if req.oob_hits >= 2 { m.use_shortlist = false; }
+                        } else if out.n_acc >= 2 {
+                            req.oob_hits = 0;
                         }
-                        let m_last = (ws.h_stream.as_ptr() as *const f32).add((n_acc - 1) * hip::engine::HC_DIM) as *const std::ffi::c_void;
-                        m.set_multi_from_dev(engine, m_last);
+                        unsafe {
+                            if out.n_acc == 4 {
+                                let m2 = (ws.h_stream.as_ptr() as *const f32)
+                                    .add((row_off + 2) * hip::engine::HC_DIM)
+                                    as *const std::ffi::c_void;
+                                m.kv_step(engine, m2, cand[3], out.start_pos + 2);
+                            }
+                            let m_last = (ws.h_stream.as_ptr() as *const f32)
+                                .add((row_off + out.n_acc - 1) * hip::engine::HC_DIM)
+                                as *const std::ffi::c_void;
+                            m.set_multi_from_dev(engine, m_last);
+                        }
+                    }
+
+                    let mut finished = false;
+                    req.spec_rounds += 1;
+                    req.spec_accepted += out.n_acc;
+                    for k in 1..out.n_acc {
+                        let t = cand[k];
+                        if t == EOS_IM_END || t == EOS_EOT || req.out_ids.len() >= req.creq.max_tokens {
+                            finished = true;
+                            break;
+                        }
+                        req.out_ids.push(t);
+                    }
+                    if !finished {
+                        if out.next_tok == EOS_IM_END || out.next_tok == EOS_EOT || req.out_ids.len() >= req.creq.max_tokens {
+                            finished = true;
+                        } else {
+                            req.cur = out.next_tok;
+                            req.out_ids.push(out.next_tok);
+                            if req.out_ids.len() >= req.creq.max_tokens {
+                                finished = true;
+                            }
+                        }
+                    }
+
+                    let full = tok.decode(&req.out_ids);
+                    if full.len() > req.emitted_bytes && !full[req.emitted_bytes..].contains('\u{FFFD}') {
+                        let delta = full[req.emitted_bytes..].to_string();
+                        req.emitted_bytes = full.len();
+                        if req.tx.send(StreamEv::Delta(delta)).is_err() {
+                            finished = true;
+                        }
+                    }
+
+                    if finished {
+                        let gen_s = req.t0.elapsed().as_secs_f64();
+                        let tps = if gen_s > 0.0 { req.out_ids.len() as f64 / gen_s } else { 0.0 };
+                        let avg_acc = if req.spec_rounds > 0 { req.spec_accepted as f64 / req.spec_rounds as f64 } else { 1.0 };
+                        let eff_pf_toks = req.prefill_toks.saturating_sub(req.cached_prefix_toks);
+                        println!(
+                            "[serve slot={sidx} batch={}] pf={}/{} tok (cached={}, {:.2}s, {:.0} eff_tok/s) | gen={} tok in {:.2}s ({:.1} tok/s, avg_acc={:.2}, tools={}, stream={})",
+                            chunk.len(),
+                            eff_pf_toks,
+                            req.prefill_toks,
+                            req.cached_prefix_toks,
+                            req.prefill_s,
+                            eff_pf_toks as f64 / req.prefill_s.max(1e-6),
+                            req.out_ids.len(),
+                            gen_s,
+                            tps,
+                            avg_acc,
+                            req.creq.has_tools,
+                            req.creq.stream
+                        );
+                        let _ = req.tx.send(StreamEv::Done {
+                            full_text: full,
+                            prefill_toks: req.prefill_toks,
+                            gen_toks: req.out_ids.len(),
+                        });
+                    } else {
+                        active[sidx] = Some(req);
                     }
                 }
-                req.spec_rounds += 1;
-                req.spec_accepted += n_acc;
-                for k in 1..n_acc {
-                    let t = cand[k];
-                    if t == EOS_IM_END || t == EOS_EOT || req.out_ids.len() >= req.creq.max_tokens {
-                        finished = true;
-                        break;
+                continue;
+            }
+
+            // Single-slot (or fallback) path
+            for &sidx in chunk {
+                let mut req = match active[sidx].take() {
+                    Some(r) => r,
+                    None => continue,
+                };
+                mount(sidx, &mut current_slot, &mut parked_state, &mut gpu_slots, engine, ws, mtp);
+
+                let mut finished = false;
+                if use_spec && mtp.is_some() && engine.slot.pos + 4 <= engine.slot.max_seq {
+                    let start_pos = engine.slot.pos;
+                    let d3 = {
+                        let m = mtp.as_mut().unwrap();
+                        unsafe { m.draft_3(engine, &ws.fk, req.cur, start_pos) }
+                    };
+                    let cand = [req.cur, d3[0], d3[1], d3[2]];
+                    let verify = unsafe { step_tokens_m4(engine, ws, &cand, None) };
+                    let mut n_acc = 1usize;
+                    let mut next_tok = verify[0];
+                    for k in 0..3 {
+                        if verify[k] == cand[k + 1] {
+                            n_acc += 1;
+                            next_tok = verify[k + 1];
+                        } else {
+                            break;
+                        }
                     }
-                    req.out_ids.push(t);
-                }
-                if !finished {
-                    if next_tok == EOS_IM_END || next_tok == EOS_EOT || req.out_ids.len() >= req.creq.max_tokens {
+                    unsafe { commit_m4(engine, ws, n_acc); }
+                    if let Some(ple) = engine.ple.as_mut() {
+                        unsafe { ple.rollback_and_replay(&engine.stream, n_acc, &cand); }
+                    }
+                    if let Some(m) = mtp.as_mut() {
+                        if next_tok >= 81920 && next_tok < 248000 {
+                            req.oob_hits += 1;
+                            if req.oob_hits >= 2 { m.use_shortlist = false; }
+                        } else if n_acc >= 2 {
+                            req.oob_hits = 0;
+                        }
+                        unsafe {
+                            if n_acc == 4 {
+                                let m2 = (ws.h_stream.as_ptr() as *const f32).add(2 * hip::engine::HC_DIM) as *const std::ffi::c_void;
+                                m.kv_step(engine, m2, cand[3], start_pos + 2);
+                            }
+                            let m_last = (ws.h_stream.as_ptr() as *const f32).add((n_acc - 1) * hip::engine::HC_DIM) as *const std::ffi::c_void;
+                            m.set_multi_from_dev(engine, m_last);
+                        }
+                    }
+                    req.spec_rounds += 1;
+                    req.spec_accepted += n_acc;
+                    for k in 1..n_acc {
+                        let t = cand[k];
+                        if t == EOS_IM_END || t == EOS_EOT || req.out_ids.len() >= req.creq.max_tokens {
+                            finished = true;
+                            break;
+                        }
+                        req.out_ids.push(t);
+                    }
+                    if !finished {
+                        if next_tok == EOS_IM_END || next_tok == EOS_EOT || req.out_ids.len() >= req.creq.max_tokens {
+                            finished = true;
+                        } else {
+                            req.cur = next_tok;
+                            req.out_ids.push(next_tok);
+                            if req.out_ids.len() >= req.creq.max_tokens { finished = true; }
+                        }
+                    }
+                } else if engine.slot.pos + 1 <= engine.slot.max_seq {
+                    let next_tok = unsafe { engine.step_token(req.cur) };
+                    if next_tok == EOS_IM_END || next_tok == EOS_EOT {
                         finished = true;
                     } else {
                         req.cur = next_tok;
                         req.out_ids.push(next_tok);
                         if req.out_ids.len() >= req.creq.max_tokens { finished = true; }
                     }
-                }
-            } else if engine.slot.pos + 1 <= engine.slot.max_seq {
-                let next_tok = unsafe { engine.step_token(req.cur) };
-                if next_tok == EOS_IM_END || next_tok == EOS_EOT {
-                    finished = true;
                 } else {
-                    req.cur = next_tok;
-                    req.out_ids.push(next_tok);
-                    if req.out_ids.len() >= req.creq.max_tokens { finished = true; }
+                    finished = true;
                 }
-            } else {
-                finished = true;
-            }
 
-            let full = tok.decode(&req.out_ids);
-            if full.len() > req.emitted_bytes && !full[req.emitted_bytes..].contains('\u{FFFD}') {
-                let delta = full[req.emitted_bytes..].to_string();
-                req.emitted_bytes = full.len();
-                if req.tx.send(StreamEv::Delta(delta)).is_err() {
-                    finished = true; // client disconnected
+                let full = tok.decode(&req.out_ids);
+                if full.len() > req.emitted_bytes && !full[req.emitted_bytes..].contains('\u{FFFD}') {
+                    let delta = full[req.emitted_bytes..].to_string();
+                    req.emitted_bytes = full.len();
+                    if req.tx.send(StreamEv::Delta(delta)).is_err() {
+                        finished = true;
+                    }
                 }
-            }
 
-            if finished {
-                let gen_s = req.t0.elapsed().as_secs_f64();
-                let tps = if gen_s > 0.0 { req.out_ids.len() as f64 / gen_s } else { 0.0 };
-                let avg_acc = if req.spec_rounds > 0 { req.spec_accepted as f64 / req.spec_rounds as f64 } else { 1.0 };
-                println!(
-                    "[serve slot={sidx}] pf={} tok ({:.0} tok/s) | gen={} tok in {:.2}s ({:.1} tok/s, avg_acc={:.2}, tools={}, stream={})",
-                    req.prefill_toks, req.prefill_toks as f64 / req.prefill_s.max(1e-6),
-                    req.out_ids.len(), gen_s, tps, avg_acc, req.creq.has_tools, req.creq.stream
-                );
-                let _ = req.tx.send(StreamEv::Done { full_text: full, prefill_toks: req.prefill_toks, gen_toks: req.out_ids.len() });
-            } else {
-                active[sidx] = Some(req);
+                if finished {
+                    let gen_s = req.t0.elapsed().as_secs_f64();
+                    let tps = if gen_s > 0.0 { req.out_ids.len() as f64 / gen_s } else { 0.0 };
+                    let avg_acc = if req.spec_rounds > 0 { req.spec_accepted as f64 / req.spec_rounds as f64 } else { 1.0 };
+                    let eff_pf_toks = req.prefill_toks.saturating_sub(req.cached_prefix_toks);
+                    println!(
+                        "[serve slot={sidx} batch=1] pf={}/{} tok (cached={}, {:.2}s, {:.0} eff_tok/s) | gen={} tok in {:.2}s ({:.1} tok/s, avg_acc={:.2}, tools={}, stream={})",
+                        eff_pf_toks,
+                        req.prefill_toks,
+                        req.cached_prefix_toks,
+                        req.prefill_s,
+                        eff_pf_toks as f64 / req.prefill_s.max(1e-6),
+                        req.out_ids.len(),
+                        gen_s,
+                        tps,
+                        avg_acc,
+                        req.creq.has_tools,
+                        req.creq.stream
+                    );
+                    let _ = req.tx.send(StreamEv::Done {
+                        full_text: full,
+                        prefill_toks: req.prefill_toks,
+                        gen_toks: req.out_ids.len(),
+                    });
+                } else {
+                    active[sidx] = Some(req);
+                }
             }
         }
     }

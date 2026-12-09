@@ -235,6 +235,7 @@ impl PleLayer1 {
     /// Look up PLE embedding vectors for `tokens` into `self.ple_vec[0..tokens.len(), 2048]`.
     /// Updates `self.prev2` only when `advance_prev` is true (false during M=4 speculative verify!).
     pub fn fill_ple_vecs(&mut self, tokens: &[u32], advance_prev: bool) {
+        use std::os::unix::fs::FileExt;
         let mut p2 = self.prev2;
         let dst = self.ple_vec.as_mut_slice();
         let mut row_buf = [0u8; 128];
@@ -247,8 +248,7 @@ impl PleLayer1 {
                 let row = (gid % self.shard_size) as u64;
                 let (ref path, off) = self.shards[s_idx];
                 let f = self.open_files.entry(path.clone()).or_insert_with(|| File::open(path).unwrap());
-                f.seek(SeekFrom::Start(off + row * 128)).unwrap();
-                f.read_exact(&mut row_buf).unwrap();
+                f.read_exact_at(&mut row_buf, off + row * 128).unwrap();
                 let hbase = base + h * 128;
                 for j in 0..128 {
                     dst[hbase + j] = fp8_e4m3_to_f32(row_buf[j]) * self.weight_scale;
@@ -259,6 +259,130 @@ impl PleLayer1 {
         if advance_prev {
             self.prev2 = p2;
         }
+    }
+
+    pub fn fill_ple_vecs_at(&mut self, row_offset: usize, prev2: [i64; 2], tokens: &[u32; 4]) {
+        use std::os::unix::fs::FileExt;
+        let mut p2 = prev2;
+        let dst = self.ple_vec.as_mut_slice();
+        let mut row_buf = [0u8; 128];
+        for (m, &tok) in tokens.iter().enumerate() {
+            let ids = compute_ple_ids(tok as i64, p2, self.multipliers, self.sizes, self.offsets);
+            let base = (row_offset + m) * HIDDEN;
+            for h in 0..16 {
+                let gid = ids[h];
+                let s_idx = (gid / self.shard_size) as usize;
+                let row = (gid % self.shard_size) as u64;
+                let (ref path, off) = self.shards[s_idx];
+                let f = self.open_files.entry(path.clone()).or_insert_with(|| File::open(path).unwrap());
+                f.read_exact_at(&mut row_buf, off + row * 128).unwrap();
+                let hbase = base + h * 128;
+                for j in 0..128 {
+                    dst[hbase + j] = fp8_e4m3_to_f32(row_buf[j]) * self.weight_scale;
+                }
+            }
+            p2 = [p2[1], tok as i64];
+        }
+    }
+
+    pub unsafe fn rollback_and_replay_slot(
+        &self,
+        s: &HipStream,
+        row_offset: usize,
+        conv_state_ptr: *mut c_void,
+        snap_conv_ptr: *const c_void,
+        prev2: &mut [i64; 2],
+        n_acc: usize,
+        accepted_tokens: &[u32; 4],
+    ) {
+        if n_acc < 4 {
+            s.memcpy_d2d_async(conv_state_ptr, snap_conv_ptr, HC_DIM * 9 * 4);
+            let mut pnm = (self.ple_normed.as_ptr() as *mut f32).add(row_offset * HC_DIM) as *mut c_void;
+            let mut pcw = self.conv_w.as_ptr();
+            let mut pst = conv_state_ptr;
+            let mut pcb = (self.ple_cb.as_ptr() as *mut f32).add(row_offset * HC_DIM) as *mut c_void;
+            let mut m_i = n_acc as c_int;
+            let mut a_c: [*mut c_void; 5] = [
+                (&mut pnm as *mut *mut c_void) as *mut c_void, (&mut pcw as *mut *mut c_void) as *mut c_void,
+                (&mut pst as *mut *mut c_void) as *mut c_void, (&mut pcb as *mut *mut c_void) as *mut c_void,
+                (&mut m_i as *mut c_int) as *mut c_void,
+            ];
+            self.pk.ple_conv_seq.launch((32, 1, 1), (256, 1, 1), 0, s, &mut a_c);
+        }
+        for &t in &accepted_tokens[..n_acc] {
+            *prev2 = [prev2[1], t as i64];
+        }
+    }
+
+    /// Batched Layer 1 PLE across `n_slots` active slots (each 4 tokens, padded to `m_pad = 8` or `16`).
+    pub unsafe fn apply_layer1_batched_slots(
+        &self,
+        fk: &FastKernels,
+        s: &HipStream,
+        mut h_stream: *mut c_void,
+        mut blk_out: *mut c_void,
+        mut prev_inj: *mut c_void,
+        m_pad: usize,
+        n_slots: usize,
+        conv_states: &[*mut c_void],
+        snap_conv_states: &[*mut c_void],
+    ) {
+        let mut a_cb: [*mut c_void; 3] = [
+            (&mut h_stream as *mut *mut c_void) as *mut c_void,
+            (&mut blk_out as *mut *mut c_void) as *mut c_void,
+            (&mut prev_inj as *mut *mut c_void) as *mut c_void,
+        ];
+        self.pk.hc_combine_only.launch(((4 * m_pad) as u32, 1, 1), (256, 1, 1), 0, s, &mut a_cb);
+
+        for off in (0..m_pad).step_by(8) {
+            let x = (self.ple_vec.as_ptr() as *mut f32).add(off * HIDDEN) as *mut c_void;
+            let yk = (self.ple_k.as_ptr() as *mut f32).add(off * HC_DIM) as *mut c_void;
+            let yv = (self.ple_v.as_ptr() as *mut f32).add(off * HIDDEN) as *mut c_void;
+            launch_mat_gemv_m8(fk, s, MatWeight::Bf16(self.key_proj.as_ptr()), x, yk, HC_DIM, HIDDEN);
+            launch_mat_gemv_m8(fk, s, MatWeight::Bf16(self.value_proj.as_ptr()), x, yv, HIDDEN, HIDDEN);
+        }
+
+        let mut pk_p = self.ple_k.as_ptr();
+        let mut pv_p = self.ple_v.as_ptr();
+        let mut pnk = self.norm_key.as_ptr();
+        let mut pnq = self.norm_query.as_ptr();
+        let mut pnc = self.norm_conv.as_ptr();
+        let mut pgd = self.ple_gated.as_ptr();
+        let mut pnm = self.ple_normed.as_ptr();
+        let mut a_g: [*mut c_void; 8] = [
+            (&mut pk_p as *mut *mut c_void) as *mut c_void, (&mut pv_p as *mut *mut c_void) as *mut c_void,
+            (&mut h_stream as *mut *mut c_void) as *mut c_void, (&mut pnk as *mut *mut c_void) as *mut c_void,
+            (&mut pnq as *mut *mut c_void) as *mut c_void, (&mut pnc as *mut *mut c_void) as *mut c_void,
+            (&mut pgd as *mut *mut c_void) as *mut c_void, (&mut pnm as *mut *mut c_void) as *mut c_void,
+        ];
+        self.pk.ple_gate.launch((4, (n_slots * 4) as u32, 1), (256, 1, 1), 0, s, &mut a_g);
+
+        for b in 0..n_slots {
+            s.memcpy_d2d_async(snap_conv_states[b], conv_states[b], HC_DIM * 9 * 4);
+            let row_off = b * 4;
+            let mut pnm_b = (self.ple_normed.as_ptr() as *mut f32).add(row_off * HC_DIM) as *mut c_void;
+            let mut pcw = self.conv_w.as_ptr();
+            let mut pst = conv_states[b];
+            let mut pcb_b = (self.ple_cb.as_ptr() as *mut f32).add(row_off * HC_DIM) as *mut c_void;
+            let mut m_four: c_int = 4;
+            let mut a_c: [*mut c_void; 5] = [
+                (&mut pnm_b as *mut *mut c_void) as *mut c_void, (&mut pcw as *mut *mut c_void) as *mut c_void,
+                (&mut pst as *mut *mut c_void) as *mut c_void, (&mut pcb_b as *mut *mut c_void) as *mut c_void,
+                (&mut m_four as *mut c_int) as *mut c_void,
+            ];
+            self.pk.ple_conv_seq.launch((32, 1, 1), (256, 1, 1), 0, s, &mut a_c);
+        }
+
+        let n_active_elems = n_slots * 4 * HC_DIM;
+        let mut n_tot = n_active_elems as c_int;
+        let mut pcb = self.ple_cb.as_ptr();
+        let mut a_a: [*mut c_void; 4] = [
+            (&mut h_stream as *mut *mut c_void) as *mut c_void,
+            (&mut pgd as *mut *mut c_void) as *mut c_void,
+            (&mut pcb as *mut *mut c_void) as *mut c_void,
+            (&mut n_tot as *mut c_int) as *mut c_void,
+        ];
+        self.pk.ple_add.launch((((n_active_elems + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, s, &mut a_a);
     }
 
     pub unsafe fn snapshot(&self, s: &HipStream) {
@@ -308,14 +432,36 @@ impl PleLayer1 {
         if m == 1 {
             launch_bf16_gemv(k, s, self.key_proj.as_ptr(), self.ple_vec.as_ptr(), self.ple_k.as_ptr(), HC_DIM, HIDDEN);
             launch_bf16_gemv(k, s, self.value_proj.as_ptr(), self.ple_vec.as_ptr(), self.ple_v.as_ptr(), HIDDEN, HIDDEN);
-        } else if m == 8 && fk.is_some() {
-            let f = fk.unwrap();
-            launch_mat_gemv_m8(f, s, MatWeight::Bf16(self.key_proj.as_ptr()), self.ple_vec.as_ptr(), self.ple_k.as_ptr(), HC_DIM, HIDDEN);
-            launch_mat_gemv_m8(f, s, MatWeight::Bf16(self.value_proj.as_ptr()), self.ple_vec.as_ptr(), self.ple_v.as_ptr(), HIDDEN, HIDDEN);
         } else if m == 4 && fk.is_some() {
             let f = fk.unwrap();
             launch_mat_gemv_m4(f, s, MatWeight::Bf16(self.key_proj.as_ptr()), self.ple_vec.as_ptr(), self.ple_k.as_ptr(), HC_DIM, HIDDEN);
             launch_mat_gemv_m4(f, s, MatWeight::Bf16(self.value_proj.as_ptr()), self.ple_vec.as_ptr(), self.ple_v.as_ptr(), HIDDEN, HIDDEN);
+        } else if m >= 8 && fk.is_some() {
+            let f = fk.unwrap();
+            let mut off = 0usize;
+            while off + 8 <= m {
+                let x = (self.ple_vec.as_ptr() as *mut f32).add(off * HIDDEN) as *mut c_void;
+                let yk = (self.ple_k.as_ptr() as *mut f32).add(off * HC_DIM) as *mut c_void;
+                let yv = (self.ple_v.as_ptr() as *mut f32).add(off * HIDDEN) as *mut c_void;
+                launch_mat_gemv_m8(f, s, MatWeight::Bf16(self.key_proj.as_ptr()), x, yk, HC_DIM, HIDDEN);
+                launch_mat_gemv_m8(f, s, MatWeight::Bf16(self.value_proj.as_ptr()), x, yv, HIDDEN, HIDDEN);
+                off += 8;
+            }
+            if off + 4 <= m {
+                let x = (self.ple_vec.as_ptr() as *mut f32).add(off * HIDDEN) as *mut c_void;
+                let yk = (self.ple_k.as_ptr() as *mut f32).add(off * HC_DIM) as *mut c_void;
+                let yv = (self.ple_v.as_ptr() as *mut f32).add(off * HIDDEN) as *mut c_void;
+                launch_mat_gemv_m4(f, s, MatWeight::Bf16(self.key_proj.as_ptr()), x, yk, HC_DIM, HIDDEN);
+                launch_mat_gemv_m4(f, s, MatWeight::Bf16(self.value_proj.as_ptr()), x, yv, HIDDEN, HIDDEN);
+                off += 4;
+            }
+            for i in off..m {
+                let x = (self.ple_vec.as_ptr() as *mut f32).add(i * HIDDEN) as *mut c_void;
+                let yk = (self.ple_k.as_ptr() as *mut f32).add(i * HC_DIM) as *mut c_void;
+                let yv = (self.ple_v.as_ptr() as *mut f32).add(i * HIDDEN) as *mut c_void;
+                launch_bf16_gemv(k, s, self.key_proj.as_ptr(), x, yk, HC_DIM, HIDDEN);
+                launch_bf16_gemv(k, s, self.value_proj.as_ptr(), x, yv, HIDDEN, HIDDEN);
+            }
         } else {
             for i in 0..m {
                 let x = (self.ple_vec.as_ptr() as *mut f32).add(i * HIDDEN) as *mut c_void;
