@@ -1,0 +1,11 @@
+[package]
+name = "brane-amd"
+version = "0.1.0"
+edition = "2021"
+description = "Pure Rust + custom RDNA 3.5 (gfx1151) HIP inference & 4-slot 131K OpenAI/MCP server for Qwen4-35B-A3B"
+
+# Zero external crates: pure Rust std + dynamic dlopen of libamdhip64 / libhipblaslt.
+[dependencies]
+
+[profile.release]
+opt-level = 3
