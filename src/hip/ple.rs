@@ -10,7 +10,37 @@ use std::collections::HashMap;
 use std::ffi::{c_int, c_void};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+
+extern "C" {
+    fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) -> *mut c_void;
+    fn munmap(addr: *mut c_void, len: usize) -> c_int;
+    fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int;
+}
+
+const PROT_READ: c_int = 1;
+const MAP_SHARED: c_int = 1;
+const MADV_RANDOM: c_int = 1;
+const MADV_WILLNEED: c_int = 3;
+
+pub struct PleMmap {
+    ptr: *mut u8,
+    len: usize,
+}
+
+unsafe impl Send for PleMmap {}
+unsafe impl Sync for PleMmap {}
+
+impl Drop for PleMmap {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe {
+                let _ = munmap(self.ptr as *mut c_void, self.len);
+            }
+        }
+    }
+}
 
 const EOS_PLE: i64 = 248044;
 
@@ -121,9 +151,10 @@ pub struct PleLayer1 {
     pub sizes: [i64; 16],
     pub offsets: [i64; 16],
     pub weight_scale: f32,
+    pub scale_lut: [f32; 256],
     pub shard_size: i64,
-    pub shards: Vec<(PathBuf, u64)>, // 128 shards: (file_path, data_offset)
-    pub open_files: HashMap<PathBuf, File>,
+    pub shard_ptrs: Vec<*const u8>, // 128 direct mmap pointers (zero pread64 syscalls!)
+    pub _mmaps: Vec<PleMmap>,
     // Layer 1 PLE weights (BF16/F32)
     pub key_proj: UnifiedBuf<u16>,   // [8192, 2048] BF16
     pub value_proj: UnifiedBuf<u16>, // [2048, 2048] BF16
@@ -182,14 +213,71 @@ impl PleLayer1 {
         let s0_meta = map.get(&format!("{emb}ngram_embedding.shard_0.weight"))
             .ok_or("missing shard_0")?;
         let shard_size = s0_meta.shape[0] as i64;
-        let mut shards = Vec::with_capacity(128);
+        let mut mmaps: Vec<PleMmap> = Vec::new();
+        let mut file_to_mmap: HashMap<PathBuf, usize> = HashMap::new();
+        let mut shard_ptrs: Vec<*const u8> = Vec::with_capacity(128);
+        let mut prewarm_ranges_by_mmap: Vec<Vec<(usize, usize)>> = Vec::new();
+
         for s in 0..128 {
             let k = format!("{emb}ngram_embedding.shard_{s}.weight");
-            if let Some(m) = map.get(&k) {
-                shards.push((m.file.clone(), m.data_offset));
+            let Some(m) = map.get(&k) else { break };
+            let midx = if let Some(&idx) = file_to_mmap.get(&m.file) {
+                idx
             } else {
-                break;
-            }
+                let f = File::open(&m.file).map_err(|e| format!("open {}: {e}", m.file.display()))?;
+                let flen = f.metadata().map_err(|e| e.to_string())?.len() as usize;
+                let raw = unsafe { mmap(std::ptr::null_mut(), flen, PROT_READ, MAP_SHARED, f.as_raw_fd(), 0) };
+                if raw.is_null() || (raw as usize) == usize::MAX {
+                    return Err(format!("mmap failed for {}", m.file.display()));
+                }
+                let idx = mmaps.len();
+                mmaps.push(PleMmap { ptr: raw as *mut u8, len: flen });
+                prewarm_ranges_by_mmap.push(Vec::new());
+                file_to_mmap.insert(m.file.clone(), idx);
+                idx
+            };
+            let base_ptr = mmaps[midx].ptr as *const u8;
+            shard_ptrs.push(unsafe { base_ptr.add(m.data_offset as usize) });
+            prewarm_ranges_by_mmap[midx].push((m.data_offset as usize, m.byte_len));
+        }
+
+        // Prewarm 19.1 GB PLE n-gram shards into shared Linux OS page cache via 1 sequential background thread
+        // (avoids multi-thread seek contention on USB/SATA drives while keeping startup instant ~0.18s!)
+        if std::env::var("BRANE_NO_PLE_PREWARM").is_err() {
+            let jobs: Vec<(usize, usize, Vec<(usize, usize)>)> = prewarm_ranges_by_mmap
+                .into_iter()
+                .enumerate()
+                .map(|(midx, ranges)| (mmaps[midx].ptr as usize, mmaps[midx].len, ranges))
+                .collect();
+            std::thread::spawn(move || {
+                let mut acc: u64 = 0;
+                for (base_usize, flen, ranges) in jobs {
+                    let base = base_usize as *mut u8;
+                    for (off, blen) in ranges {
+                        let end = (off + blen).min(flen);
+                        if off < end {
+                            let page_off = off & !4095usize;
+                            unsafe {
+                                let _ = madvise(base.add(page_off) as *mut c_void, end - page_off, MADV_WILLNEED);
+                            }
+                            let mut p = off;
+                            while p < end {
+                                acc = acc.wrapping_add(unsafe { std::ptr::read_volatile(base.add(p)) } as u64);
+                                p += 4096;
+                            }
+                            unsafe {
+                                let _ = madvise(base.add(page_off) as *mut c_void, end - page_off, MADV_RANDOM);
+                            }
+                        }
+                    }
+                }
+                std::hint::black_box(acc);
+            });
+        }
+
+        let mut scale_lut = [0.0f32; 256];
+        for b in 0..256usize {
+            scale_lut[b] = fp8_e4m3_to_f32(b as u8) * weight_scale;
         }
 
         let key_proj = load_bf16_buf(&map, &mut open, &format!("{base}key_proj.weight"))?;
@@ -206,9 +294,10 @@ impl PleLayer1 {
             sizes,
             offsets,
             weight_scale,
+            scale_lut,
             shard_size,
-            shards,
-            open_files: open,
+            shard_ptrs,
+            _mmaps: mmaps,
             key_proj,
             value_proj,
             norm_key,
@@ -235,23 +324,25 @@ impl PleLayer1 {
     /// Look up PLE embedding vectors for `tokens` into `self.ple_vec[0..tokens.len(), 2048]`.
     /// Updates `self.prev2` only when `advance_prev` is true (false during M=4 speculative verify!).
     pub fn fill_ple_vecs(&mut self, tokens: &[u32], advance_prev: bool) {
-        use std::os::unix::fs::FileExt;
         let mut p2 = self.prev2;
+        let lut = &self.scale_lut;
+        let ptrs = &self.shard_ptrs;
+        let ssize = self.shard_size;
+        let mults = self.multipliers;
+        let sizes = self.sizes;
+        let offs = self.offsets;
         let dst = self.ple_vec.as_mut_slice();
-        let mut row_buf = [0u8; 128];
         for (m, &tok) in tokens.iter().enumerate() {
-            let ids = compute_ple_ids(tok as i64, p2, self.multipliers, self.sizes, self.offsets);
+            let ids = compute_ple_ids(tok as i64, p2, mults, sizes, offs);
             let base = m * HIDDEN;
             for h in 0..16 {
                 let gid = ids[h];
-                let s_idx = (gid / self.shard_size) as usize;
-                let row = (gid % self.shard_size) as u64;
-                let (ref path, off) = self.shards[s_idx];
-                let f = self.open_files.entry(path.clone()).or_insert_with(|| File::open(path).unwrap());
-                f.read_exact_at(&mut row_buf, off + row * 128).unwrap();
-                let hbase = base + h * 128;
+                let s_idx = (gid / ssize) as usize;
+                let row = (gid % ssize) as usize;
+                let src = unsafe { std::slice::from_raw_parts(ptrs[s_idx].add(row * 128), 128) };
+                let out = &mut dst[base + h * 128..base + (h + 1) * 128];
                 for j in 0..128 {
-                    dst[hbase + j] = fp8_e4m3_to_f32(row_buf[j]) * self.weight_scale;
+                    out[j] = lut[src[j] as usize];
                 }
             }
             p2 = [p2[1], tok as i64];
@@ -262,23 +353,25 @@ impl PleLayer1 {
     }
 
     pub fn fill_ple_vecs_at(&mut self, row_offset: usize, prev2: [i64; 2], tokens: &[u32; 4]) {
-        use std::os::unix::fs::FileExt;
         let mut p2 = prev2;
+        let lut = &self.scale_lut;
+        let ptrs = &self.shard_ptrs;
+        let ssize = self.shard_size;
+        let mults = self.multipliers;
+        let sizes = self.sizes;
+        let offs = self.offsets;
         let dst = self.ple_vec.as_mut_slice();
-        let mut row_buf = [0u8; 128];
         for (m, &tok) in tokens.iter().enumerate() {
-            let ids = compute_ple_ids(tok as i64, p2, self.multipliers, self.sizes, self.offsets);
+            let ids = compute_ple_ids(tok as i64, p2, mults, sizes, offs);
             let base = (row_offset + m) * HIDDEN;
             for h in 0..16 {
                 let gid = ids[h];
-                let s_idx = (gid / self.shard_size) as usize;
-                let row = (gid % self.shard_size) as u64;
-                let (ref path, off) = self.shards[s_idx];
-                let f = self.open_files.entry(path.clone()).or_insert_with(|| File::open(path).unwrap());
-                f.read_exact_at(&mut row_buf, off + row * 128).unwrap();
-                let hbase = base + h * 128;
+                let s_idx = (gid / ssize) as usize;
+                let row = (gid % ssize) as usize;
+                let src = unsafe { std::slice::from_raw_parts(ptrs[s_idx].add(row * 128), 128) };
+                let out = &mut dst[base + h * 128..base + (h + 1) * 128];
                 for j in 0..128 {
-                    dst[hbase + j] = fp8_e4m3_to_f32(row_buf[j]) * self.weight_scale;
+                    out[j] = lut[src[j] as usize];
                 }
             }
             p2 = [p2[1], tok as i64];

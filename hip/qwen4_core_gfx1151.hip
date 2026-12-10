@@ -3368,17 +3368,19 @@ extern "C" __global__ void qsa_pack_kv_bf16(
     v_pack[dst] = v_cache[idx];
 }
 
-// Causal scale(0.0625) + softmax in-place on S[8 * c, c] BF16!
+// Causal scale(0.0625) + softmax in-place on S[8 * c, total_kv] BF16 (supports arbitrary start_pos >= 0)!
 // grid=(8 * c, 1, 1), block=(256, 1, 1)
 extern "C" __global__ void qsa_causal_softmax_bf16(
-    u16* __restrict__ scores,          // [8 * c, c] BF16 inout
-    int c
+    u16* __restrict__ scores,          // [8 * c, total_kv] BF16 inout
+    int c,
+    int total_kv,
+    int start_pos
 ) {
     int row = (int)bid_x();
     int m = row % c;
-    int valid = m + 1;
+    int valid = start_pos + m + 1;
     u32 tid = tid_x();
-    u16* srow = scores + (u64)row * (u64)c;
+    u16* srow = scores + (u64)row * (u64)total_kv;
 
     float mx = -1.0e30f;
     for (int j = (int)tid; j < valid; j += 256) {
@@ -3403,7 +3405,7 @@ extern "C" __global__ void qsa_causal_softmax_bf16(
         srow[j] = f32_to_bf16(e);
         lsum += e;
     }
-    for (int j = valid + (int)tid; j < c; j += 256) {
+    for (int j = valid + (int)tid; j < total_kv; j += 256) {
         srow[j] = 0;
     }
     lsum = wave32_sum(lsum);
@@ -4168,29 +4170,46 @@ extern "C" __global__ void moe_build_unique_m8(
     int* __restrict__ uniq_eids,        // [64]
     u64* __restrict__ uniq_slots        // [64]
 ) {
-    if (tid_x() != 0u) return;
-    int eids[64];
-    for (int i = 0; i < 64; i++) eids[i] = expert_ids[i];
-    int u_cnt = 0;
-    for (int t = 0; t < 8; t++) {
-        for (int k = 0; k < 8; k++) {
-            int e = eids[t * 8 + k];
-            int found = -1;
-            for (int u = 0; u < u_cnt; u++) {
-                if (uniq_eids[u] == e) { found = u; break; }
-            }
-            if (found < 0) {
-                found = u_cnt++;
-                uniq_eids[found] = e;
-                uniq_slots[found] = 0xFFFFFFFFFFFFFFFFull;
-            }
-            u64 mask = ~(0xFFull << (t * 8));
-            uniq_slots[found] = (uniq_slots[found] & mask) | ((u64)k << (t * 8));
+    __shared__ int   s_eids[64];
+    __shared__ short s_e2u[256];
+    __shared__ int   s_uniq[64];
+    __shared__ u64   s_slots[64];
+
+    u32 tid = tid_x();
+    if (tid < 32u) {
+        #pragma unroll
+        for (u32 i = tid; i < 256u; i += 32u) s_e2u[i] = (short)-1;
+        #pragma unroll
+        for (u32 i = tid; i < 64u; i += 32u) {
+            s_eids[i]  = expert_ids[i];
+            s_uniq[i]  = -1;
+            s_slots[i] = 0xFFFFFFFFFFFFFFFFull;
         }
     }
-    for (int u = u_cnt; u < 64; u++) {
-        uniq_eids[u] = -1;
-        uniq_slots[u] = 0xFFFFFFFFFFFFFFFFull;
+    barrier();
+    if (tid == 0u) {
+        int u_cnt = 0;
+        for (int idx = 0; idx < 64; ++idx) {
+            int e = s_eids[idx];
+            if ((u32)e >= 256u) continue;
+            int u = (int)s_e2u[e];
+            if (u < 0) {
+                u = u_cnt++;
+                s_e2u[e]  = (short)u;
+                s_uniq[u] = e;
+            }
+            int sh = (idx >> 3) * 8;
+            u64 k = (u64)(idx & 7);
+            s_slots[u] = (s_slots[u] & ~(0xFFull << sh)) | (k << sh);
+        }
+    }
+    barrier();
+    if (tid < 32u) {
+        #pragma unroll
+        for (u32 i = tid; i < 64u; i += 32u) {
+            uniq_eids[i]  = s_uniq[i];
+            uniq_slots[i] = s_slots[i];
+        }
     }
 }
 
@@ -6562,7 +6581,7 @@ extern "C" __global__ void hc_down_silu_g4_m4(
     #pragma unroll
     for (int r = 0; r < 2; ++r) { p[r][0] = 0.f; p[r][1] = 0.f; p[r][2] = 0.f; p[r][3] = 0.f; }
 
-    #pragma unroll
+    #pragma unroll 1
     for (int half = 0; half < 2; ++half) {
         u32x4 wv0 = W[(u64)(row_base + 0) * 256ull + (u64)(g * 2 + half)];
         u32x4 wv1 = W[(u64)(row_base + 1) * 256ull + (u64)(g * 2 + half)];
@@ -6570,7 +6589,7 @@ extern "C" __global__ void hc_down_silu_g4_m4(
             {wv0.x, wv0.y, wv0.z, wv0.w},
             {wv1.x, wv1.y, wv1.z, wv1.w}
         };
-        #pragma unroll
+        #pragma unroll 2
         for (int k = 0; k < 4; ++k) {
             int i = half * 4 + k;
             u32x4 a0 = x0[i]; u32x4 a1 = x1[i]; u32x4 a2 = x2[i]; u32x4 a3 = x3[i];
@@ -6801,7 +6820,7 @@ extern "C" __global__ void hc_down_silu_g4_m8(
 
     float p[8] = {0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
     int x_off = g * 32;
-    #pragma unroll
+    #pragma unroll 2
     for (int i = 0; i < 8; ++i) {
         u32 u = words[i];
         f16x2 w0 = __builtin_bit_cast(f16x2, 0x64006400u | (u & 0xFu) | ((u & 0xF0u) << 12)) + bias;
@@ -9235,7 +9254,7 @@ extern "C" __global__ void g4_persistent_k4096_m4(
         const u32x4* wr = W + (u64)row * 128ull;
         const f16*   sr = S + (u64)row * 64ull;
         float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        #pragma unroll
+        #pragma unroll 1
         for (int h = 0; h < 2; ++h) {
             u32 g = (u32)h * 32u + lid;
             float sc = (float)sr[g];
@@ -9251,7 +9270,7 @@ extern "C" __global__ void g4_persistent_k4096_m4(
                 wh[i*4+2] = __builtin_bit_cast(f16x2, 0x64006400u | ((u >> 16) & 0xFu) | ((u & 0xF00000u) >> 4)) + bias;
                 wh[i*4+3] = __builtin_bit_cast(f16x2, 0x64006400u | ((u >> 24) & 0xFu) | ((u & 0xF0000000u) >> 12)) + bias;
             }
-            #pragma unroll
+            #pragma unroll 1
             for (int m = 0; m < 4; ++m) {
                 float p = 0.0f;
                 #pragma unroll
@@ -9476,7 +9495,7 @@ extern "C" __global__ void g4_qkv_k2048_m8(
             wh[i*4+2] = __builtin_bit_cast(f16x2, 0x64006400u | ((u >> 16) & 0xFu) | ((u & 0xF00000u) >> 4)) + bias;
             wh[i*4+3] = __builtin_bit_cast(f16x2, 0x64006400u | ((u >> 24) & 0xFu) | ((u & 0xF0000000u) >> 12)) + bias;
         }
-        #pragma unroll
+        #pragma unroll 1
         for (int m = 0; m < 8; ++m) {
             float p = 0.0f;
             #pragma unroll
@@ -9516,8 +9535,8 @@ extern "C" __global__ void g4_lm_head_argmax_m8(
     }
     barrier();
 
-    float bv[8] = {-1e30f,-1e30f,-1e30f,-1e30f,-1e30f,-1e30f,-1e30f,-1e30f};
-    int   bi[8] = {0,0,0,0,0,0,0,0};
+    float my_bv = -1e30f;
+    int   my_bi = 0;
 
     const f16x2 bias = {(f16)-1032.0f, (f16)-1032.0f};
     for (int row = (int)(bid_x() * 8u + wid); row < N; row += 1280) {
@@ -9535,7 +9554,7 @@ extern "C" __global__ void g4_lm_head_argmax_m8(
             wh[i*4+2] = __builtin_bit_cast(f16x2, 0x64006400u | ((u >> 16) & 0xFu) | ((u & 0xF00000u) >> 4)) + bias;
             wh[i*4+3] = __builtin_bit_cast(f16x2, 0x64006400u | ((u >> 24) & 0xFu) | ((u & 0xF0000000u) >> 12)) + bias;
         }
-        #pragma unroll
+        #pragma unroll 1
         for (int m = 0; m < 8; ++m) {
             float p = 0.0f;
             #pragma unroll
@@ -9548,16 +9567,16 @@ extern "C" __global__ void g4_lm_head_argmax_m8(
                 p = __builtin_amdgcn_fdot2(wh[j+3], __builtin_bit_cast(f16x2, xv.w), p, false);
             }
             float s = wave32_sum(p * sc);
-            if (lid == 0u && s > bv[m]) { bv[m] = s; bi[m] = row; }
+            if ((int)lid == m && s > my_bv) { my_bv = s; my_bi = row; }
         }
     }
 
     barrier();
     float* sm_v = reinterpret_cast<float*>(&sm_x[0][0][0]);
     int*   sm_i = reinterpret_cast<int*>(sm_v + 64);
-    if (lid == 0u) {
-        #pragma unroll
-        for (int m = 0; m < 8; ++m) { sm_v[m * 8 + wid] = bv[m]; sm_i[m * 8 + wid] = bi[m]; }
+    if (lid < 8u) {
+        sm_v[lid * 8u + wid] = my_bv;
+        sm_i[lid * 8u + wid] = my_bi;
     }
     barrier();
     if (tid < 8u) {
@@ -9716,7 +9735,7 @@ extern "C" __global__ void g4_qkv_k2048_m16(
             wh[i*4+2] = __builtin_bit_cast(f16x2, 0x64006400u | ((u >> 16) & 0xFu) | ((u & 0xF00000u) >> 4)) + bias;
             wh[i*4+3] = __builtin_bit_cast(f16x2, 0x64006400u | ((u >> 24) & 0xFu) | ((u & 0xF0000000u) >> 12)) + bias;
         }
-        #pragma unroll
+        #pragma unroll 1
         for (int m = 0; m < 8; ++m) {
             float p = 0.0f;
             #pragma unroll
@@ -9731,7 +9750,7 @@ extern "C" __global__ void g4_qkv_k2048_m16(
             float s = wave32_sum(p * sc);
             if (lid == 0u) Y[(u64)m * (u64)N + (u64)row] = s;
         }
-        #pragma unroll
+        #pragma unroll 1
         for (int m = 8; m < 16; ++m) {
             float p = 0.0f;
             const u32x4* xm = Xv + (u64)m * 256ull + (u64)lid * 8ull;
@@ -9772,10 +9791,8 @@ extern "C" __global__ void g4_lm_head_argmax_m16(
     }
     barrier();
 
-    float bv[16];
-    int   bi[16];
-    #pragma unroll
-    for (int m = 0; m < 16; ++m) { bv[m] = -1e30f; bi[m] = 0; }
+    float my_bv = -1e30f;
+    int   my_bi = 0;
 
     const f16x2 bias = {(f16)-1032.0f, (f16)-1032.0f};
     for (int row = (int)(bid_x() * 8u + wid); row < N; row += 1280) {
@@ -9793,7 +9810,7 @@ extern "C" __global__ void g4_lm_head_argmax_m16(
             wh[i*4+2] = __builtin_bit_cast(f16x2, 0x64006400u | ((u >> 16) & 0xFu) | ((u & 0xF00000u) >> 4)) + bias;
             wh[i*4+3] = __builtin_bit_cast(f16x2, 0x64006400u | ((u >> 24) & 0xFu) | ((u & 0xF0000000u) >> 12)) + bias;
         }
-        #pragma unroll
+        #pragma unroll 1
         for (int m = 0; m < 8; ++m) {
             float p = 0.0f;
             #pragma unroll
@@ -9806,9 +9823,9 @@ extern "C" __global__ void g4_lm_head_argmax_m16(
                 p = __builtin_amdgcn_fdot2(wh[j+3], __builtin_bit_cast(f16x2, xv.w), p, false);
             }
             float s = wave32_sum(p * sc);
-            if (lid == 0u && s > bv[m]) { bv[m] = s; bi[m] = row; }
+            if ((int)lid == m && s > my_bv) { my_bv = s; my_bi = row; }
         }
-        #pragma unroll
+        #pragma unroll 1
         for (int m = 8; m < 16; ++m) {
             float p = 0.0f;
             const u32x4* xm = Xv + (u64)m * 256ull + (u64)lid * 8ull;
@@ -9822,16 +9839,16 @@ extern "C" __global__ void g4_lm_head_argmax_m16(
                 p = __builtin_amdgcn_fdot2(wh[j+3], __builtin_bit_cast(f16x2, xv.w), p, false);
             }
             float s = wave32_sum(p * sc);
-            if (lid == 0u && s > bv[m]) { bv[m] = s; bi[m] = row; }
+            if ((int)lid == m && s > my_bv) { my_bv = s; my_bi = row; }
         }
     }
 
     barrier();
     float* sm_v = reinterpret_cast<float*>(&sm_x[0][0][0]);
     int*   sm_i = reinterpret_cast<int*>(sm_v + 128);
-    if (lid == 0u) {
-        #pragma unroll
-        for (int m = 0; m < 16; ++m) { sm_v[m * 8 + wid] = bv[m]; sm_i[m * 8 + wid] = bi[m]; }
+    if (lid < 16u) {
+        sm_v[lid * 8u + wid] = my_bv;
+        sm_i[lid * 8u + wid] = my_bi;
     }
     barrier();
     if (tid < 16u) {
@@ -9847,44 +9864,85 @@ extern "C" __global__ void g4_lm_head_argmax_m16(
     }
 }
 
+static __device__ inline void moe_build_unique_m16_impl(
+    const int* __restrict__ expert_ids,
+    int* __restrict__ uniq_eids,
+    u64* __restrict__ uniq_slots_lo,
+    u64* __restrict__ uniq_slots_hi,
+    int m_valid
+) {
+    __shared__ int   s_eids[128];
+    __shared__ short s_e2u[256];
+    __shared__ int   s_uniq[128];
+    __shared__ u64   s_lo[128];
+    __shared__ u64   s_hi[128];
+
+    u32 tid = tid_x();
+    int n_picks = m_valid * 8;
+    if (tid < 32u) {
+        #pragma unroll
+        for (u32 i = tid; i < 256u; i += 32u) s_e2u[i] = (short)-1;
+        #pragma unroll
+        for (u32 i = tid; i < 128u; i += 32u) {
+            s_eids[i] = ((int)i < n_picks) ? expert_ids[i] : -1;
+            s_uniq[i] = -1;
+            s_lo[i]   = 0xFFFFFFFFFFFFFFFFull;
+            s_hi[i]   = 0xFFFFFFFFFFFFFFFFull;
+        }
+    }
+    barrier();
+
+    if (tid == 0u) {
+        int u_cnt = 0;
+        for (int idx = 0; idx < n_picks; ++idx) {
+            int e = s_eids[idx];
+            if ((u32)e >= 256u) continue;
+            int u = (int)s_e2u[e];
+            if (u < 0) {
+                u = u_cnt++;
+                s_e2u[e]  = (short)u;
+                s_uniq[u] = e;
+            }
+            int t = idx >> 3;
+            u64 k = (u64)(idx & 7);
+            if (t < 8) {
+                int sh = t * 8;
+                s_lo[u] = (s_lo[u] & ~(0xFFull << sh)) | (k << sh);
+            } else {
+                int sh = (t - 8) * 8;
+                s_hi[u] = (s_hi[u] & ~(0xFFull << sh)) | (k << sh);
+            }
+        }
+    }
+    barrier();
+
+    if (tid < 32u) {
+        #pragma unroll
+        for (u32 i = tid; i < 128u; i += 32u) {
+            uniq_eids[i]     = s_uniq[i];
+            uniq_slots_lo[i] = s_lo[i];
+            uniq_slots_hi[i] = s_hi[i];
+        }
+    }
+}
+
 extern "C" __global__ void moe_build_unique_m16(
     const int* __restrict__ expert_ids, // [16, 8]
     int* __restrict__ uniq_eids,        // [128]
     u64* __restrict__ uniq_slots_lo,    // [128] (tokens 0..8)
     u64* __restrict__ uniq_slots_hi     // [128] (tokens 8..16)
 ) {
-    if (tid_x() != 0u) return;
-    int eids[128];
-    for (int i = 0; i < 128; i++) eids[i] = expert_ids[i];
-    int u_cnt = 0;
-    for (int t = 0; t < 16; t++) {
-        for (int k = 0; k < 8; k++) {
-            int e = eids[t * 8 + k];
-            int found = -1;
-            for (int u = 0; u < u_cnt; u++) {
-                if (uniq_eids[u] == e) { found = u; break; }
-            }
-            if (found < 0) {
-                found = u_cnt++;
-                uniq_eids[found] = e;
-                uniq_slots_lo[found] = 0xFFFFFFFFFFFFFFFFull;
-                uniq_slots_hi[found] = 0xFFFFFFFFFFFFFFFFull;
-            }
-            if (t < 8) {
-                u64 mask = ~(0xFFull << (t * 8));
-                uniq_slots_lo[found] = (uniq_slots_lo[found] & mask) | ((u64)k << (t * 8));
-            } else {
-                int th = t - 8;
-                u64 mask = ~(0xFFull << (th * 8));
-                uniq_slots_hi[found] = (uniq_slots_hi[found] & mask) | ((u64)k << (th * 8));
-            }
-        }
-    }
-    for (int u = u_cnt; u < 128; u++) {
-        uniq_eids[u] = -1;
-        uniq_slots_lo[u] = 0xFFFFFFFFFFFFFFFFull;
-        uniq_slots_hi[u] = 0xFFFFFFFFFFFFFFFFull;
-    }
+    moe_build_unique_m16_impl(expert_ids, uniq_eids, uniq_slots_lo, uniq_slots_hi, 16);
+}
+
+extern "C" __global__ void moe_build_unique_m16_n(
+    const int* __restrict__ expert_ids, // [m_valid, 8]
+    int* __restrict__ uniq_eids,        // [128]
+    u64* __restrict__ uniq_slots_lo,    // [128]
+    u64* __restrict__ uniq_slots_hi,    // [128]
+    int m_valid
+) {
+    moe_build_unique_m16_impl(expert_ids, uniq_eids, uniq_slots_lo, uniq_slots_hi, m_valid);
 }
 
 extern "C" __global__ void moe_gu_silu_g3_dedup_m16(
@@ -9903,21 +9961,16 @@ extern "C" __global__ void moe_gu_silu_g3_dedup_m16(
     int eid = uniq_eids[u_idx];
     if (eid < 0) return;
 
-    int slots[16];
-    u32 mask = 0u;
     u64 ps_lo = uniq_slots_lo[u_idx];
     u64 ps_hi = uniq_slots_hi[u_idx];
+    u32 mask = 0u;
     #pragma unroll
     for (int m = 0; m < 8; ++m) {
-        u32 km = (u32)((ps_lo >> (m * 8)) & 0xFFull);
-        if (km < 8u) { slots[m] = m * 8 + (int)km; mask |= (1u << m); }
-        else { slots[m] = -1; }
+        if (((ps_lo >> (m * 8)) & 0xFFull) < 8ull) mask |= (1u << m);
     }
     #pragma unroll
     for (int m = 8; m < 16; ++m) {
-        u32 km = (u32)((ps_hi >> ((m - 8) * 8)) & 0xFFull);
-        if (km < 8u) { slots[m] = m * 8 + (int)km; mask |= (1u << m); }
-        else { slots[m] = -1; }
+        if (((ps_hi >> ((m - 8) * 8)) & 0xFFull) < 8ull) mask |= (1u << m);
     }
     if (mask == 0u) return;
 
@@ -9968,23 +10021,26 @@ extern "C" __global__ void moe_gu_silu_g3_dedup_m16(
     }
 
     int x_off = (int)lid * 32;
-    #pragma unroll
-    for (int m = 0; m < 16; ++m) {
-        if (mask & (1u << m)) {
-            const f16x2* xm = X_m16_h256 + (u64)m * 1024ull + x_off;
-            float ag = 0.0f, au = 0.0f;
-            #pragma unroll
-            for (int j = 0; j < 32; ++j) {
-                f16x2 xv = xm[j];
-                ag = __builtin_amdgcn_fdot2(wgh[j], xv, ag, false);
-                au = __builtin_amdgcn_fdot2(wuh[j], xv, au, false);
-            }
-            float gv = wave32_sum(ag * scg);
-            float uv = wave32_sum(au * scu);
-            if (lid == 0u) {
-                float sg = gv / (1.0f + __builtin_expf(-gv));
-                Y_inter[(u64)slots[m] * (u64)N_inter + (u64)row] = sg * uv;
-            }
+    u32 rem = mask;
+    while (rem != 0u) {
+        int m = __builtin_ctz(rem);
+        rem &= (rem - 1u);
+        u32 km = (m < 8)
+            ? (u32)((ps_lo >> (m * 8)) & 0xFFull)
+            : (u32)((ps_hi >> ((m - 8) * 8)) & 0xFFull);
+        const f16x2* xm = X_m16_h256 + (u64)m * 1024ull + x_off;
+        float ag = 0.0f, au = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            f16x2 xv = xm[j];
+            ag = __builtin_amdgcn_fdot2(wgh[j], xv, ag, false);
+            au = __builtin_amdgcn_fdot2(wuh[j], xv, au, false);
+        }
+        float gv = wave32_sum(ag * scg);
+        float uv = wave32_sum(au * scu);
+        if (lid == 0u) {
+            float sg = gv / (1.0f + __builtin_expf(-gv));
+            Y_inter[(u64)(m * 8 + (int)km) * (u64)N_inter + (u64)row] = sg * uv;
         }
     }
 }
@@ -10005,21 +10061,16 @@ extern "C" __global__ void moe_gu_silu_g4_dedup_m16(
     int eid = uniq_eids[u_idx];
     if (eid < 0) return;
 
-    int slots[16];
-    u32 mask = 0u;
     u64 ps_lo = uniq_slots_lo[u_idx];
     u64 ps_hi = uniq_slots_hi[u_idx];
+    u32 mask = 0u;
     #pragma unroll
     for (int m = 0; m < 8; ++m) {
-        u32 km = (u32)((ps_lo >> (m * 8)) & 0xFFull);
-        if (km < 8u) { slots[m] = m * 8 + (int)km; mask |= (1u << m); }
-        else { slots[m] = -1; }
+        if (((ps_lo >> (m * 8)) & 0xFFull) < 8ull) mask |= (1u << m);
     }
     #pragma unroll
     for (int m = 8; m < 16; ++m) {
-        u32 km = (u32)((ps_hi >> ((m - 8) * 8)) & 0xFFull);
-        if (km < 8u) { slots[m] = m * 8 + (int)km; mask |= (1u << m); }
-        else { slots[m] = -1; }
+        if (((ps_hi >> ((m - 8) * 8)) & 0xFFull) < 8ull) mask |= (1u << m);
     }
     if (mask == 0u) return;
 
@@ -10059,23 +10110,27 @@ extern "C" __global__ void moe_gu_silu_g4_dedup_m16(
     }
 
     int x_off = (int)lid * 32;
-    #pragma unroll
-    for (int m = 0; m < 16; ++m) {
-        if (mask & (1u << m)) {
-            const f16x2* xm = X_m16_h256 + (u64)m * 1024ull + x_off;
-            float ag = 0.0f, au = 0.0f;
-            #pragma unroll
-            for (int j = 0; j < 32; ++j) {
-                f16x2 xv = xm[j];
-                ag = __builtin_amdgcn_fdot2(wgh[j], xv, ag, false);
-                au = __builtin_amdgcn_fdot2(wuh[j], xv, au, false);
-            }
-            float gv = wave32_sum(ag * scg);
-            float uv = wave32_sum(au * scu);
-            if (lid == 0u) {
-                float sg = gv / (1.0f + __builtin_expf(-gv));
-                Y_inter[(u64)slots[m] * (u64)N_inter + (u64)row] = sg * uv;
-            }
+    u32 rem = mask;
+    while (rem != 0u) {
+        int m = __builtin_ctz(rem);
+        rem &= (rem - 1u);
+        u32 km = (m < 8)
+            ? (u32)((ps_lo >> (m * 8)) & 0xFFull)
+            : (u32)((ps_hi >> ((m - 8) * 8)) & 0xFFull);
+        const f16x2* xm = X_m16_h256 + (u64)m * 1024ull + x_off;
+        float ag = 0.0f, au = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            f16x2 xv = xm[j];
+            ag = __builtin_amdgcn_fdot2(wgh[j], xv, ag, false);
+            au = __builtin_amdgcn_fdot2(wuh[j], xv, au, false);
+        }
+        float gv = wave32_sum(ag * scg);
+        float uv = wave32_sum(au * scu);
+        if (lid == 0u) {
+            float sg = gv / (1.0f + __builtin_expf(-gv));
+            int slot = m * 8 + (int)km;
+            Y_inter[(u64)slot * (u64)N_inter + (u64)row] = sg * uv;
         }
     }
 }
@@ -10191,21 +10246,16 @@ extern "C" __global__ void moe_dn_g4_dedup_m16(
     int eid = uniq_eids[u_idx];
     if (eid < 0) return;
 
-    int slots[16];
-    u32 mask = 0u;
     u64 ps_lo = uniq_slots_lo[u_idx];
     u64 ps_hi = uniq_slots_hi[u_idx];
+    u32 mask = 0u;
     #pragma unroll
     for (int m = 0; m < 8; ++m) {
-        u32 km = (u32)((ps_lo >> (m * 8)) & 0xFFull);
-        if (km < 8u) { slots[m] = m * 8 + (int)km; mask |= (1u << m); }
-        else { slots[m] = -1; }
+        if (((ps_lo >> (m * 8)) & 0xFFull) < 8ull) mask |= (1u << m);
     }
     #pragma unroll
     for (int m = 8; m < 16; ++m) {
-        u32 km = (u32)((ps_hi >> ((m - 8) * 8)) & 0xFFull);
-        if (km < 8u) { slots[m] = m * 8 + (int)km; mask |= (1u << m); }
-        else { slots[m] = -1; }
+        if (((ps_hi >> ((m - 8) * 8)) & 0xFFull) < 8ull) mask |= (1u << m);
     }
     if (mask == 0u) return;
 
@@ -10213,6 +10263,20 @@ extern "C" __global__ void moe_dn_g4_dedup_m16(
     u32 qw  = tid >> 3;
     u32 lid = tid & 7u;
     int row = (int)(bid_x() * 32u + qw);
+
+    __shared__ f16x2 sm_x[16][256];
+    u32 rem_ld = mask;
+    int n_lds = 0;
+    while (rem_ld != 0u) {
+        int m = __builtin_ctz(rem_ld);
+        rem_ld &= (rem_ld - 1u);
+        u32 km = (m < 8)
+            ? (u32)((ps_lo >> (m * 8)) & 0xFFull)
+            : (u32)((ps_hi >> ((m - 8) * 8)) & 0xFFull);
+        sm_x[n_lds][tid] = X_inter_h256[(u64)(m * 8 + (int)km) * 256ull + (u64)tid];
+        ++n_lds;
+    }
+    barrier();
     if (row >= N_hidden) return;
 
     u64 row_off = ((u64)eid * (u64)N_hidden + (u64)row) * 16ull;
@@ -10236,15 +10300,21 @@ extern "C" __global__ void moe_dn_g4_dedup_m16(
     }
 
     int x_off = (int)lid * 32;
-    #pragma unroll
-    for (int m = 0; m < 16; ++m) {
-        if (mask & (1u << m)) {
-            const f16x2* xm = X_inter_h256 + (u64)slots[m] * 256ull + x_off;
-            float ad = 0.0f;
-            #pragma unroll
-            for (int j = 0; j < 32; ++j) ad = __builtin_amdgcn_fdot2(wdh[j], xm[j], ad, false);
-            float sv = g4_qwave8_sum(ad * sc) * top8_w[slots[m]];
-            if (lid == 0u) Y_out[(u64)slots[m] * (u64)N_hidden + (u64)row] = sv;
-        }
+    u32 rem = mask;
+    int a = 0;
+    while (rem != 0u) {
+        int m = __builtin_ctz(rem);
+        rem &= (rem - 1u);
+        u32 km = (m < 8)
+            ? (u32)((ps_lo >> (m * 8)) & 0xFFull)
+            : (u32)((ps_hi >> ((m - 8) * 8)) & 0xFFull);
+        const f16x2* xm = &sm_x[a][x_off];
+        ++a;
+        float ad = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 32; ++j) ad = __builtin_amdgcn_fdot2(wdh[j], xm[j], ad, false);
+        int slot = m * 8 + (int)km;
+        float sv = g4_qwave8_sum(ad * sc) * top8_w[slot];
+        if (lid == 0u) Y_out[(u64)slot * (u64)N_hidden + (u64)row] = sv;
     }
 }

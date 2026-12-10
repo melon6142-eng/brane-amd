@@ -487,11 +487,13 @@ struct ActiveSlot {
     spec_accepted: usize,
 }
 
-const PREFIX_RUNGS: [usize; 6] = [1024, 2048, 3072, 4096, 6144, 8192];
+const PREFIX_RUNGS: [usize; 6] = [2048, 4096, 6144, 8192, 12288, 16384];
+const EXACT_SNAP_MAX: usize = 16384;
 const SERVE_PF_CHUNK: usize = 1024;
 
 struct PrefixRungEntry {
     rung_len: usize,
+    cap_len: usize,
     tokens: Vec<u32>,
     gdn_conv: Vec<hip::GpuBuf<f32>>,
     gdn_temporal: Vec<hip::GpuBuf<u16>>,
@@ -522,6 +524,7 @@ impl PrefixRungEntry {
         }
         Self {
             rung_len,
+            cap_len: rung_len,
             tokens: Vec::new(),
             gdn_conv,
             gdn_temporal,
@@ -532,6 +535,52 @@ impl PrefixRungEntry {
             ple_conv: if has_ple { Some(hip::GpuBuf::<f32>::alloc(8192 * 9)) } else { None },
             ple_prev2: [248044, 248044],
         }
+    }
+
+    unsafe fn capture_dynamic(
+        &mut self,
+        snap_len: usize,
+        match_tokens: &[u32],
+        engine: &Qwen4HipEngine,
+        mtp: &Option<MtpHip>,
+    ) {
+        debug_assert!(snap_len <= self.cap_len);
+        self.rung_len = snap_len;
+        let kv_bytes = snap_len * hip::engine::QSA_KV_HEADS * hip::engine::QSA_HEAD_DIM * 2;
+        for g in 0..30 {
+            engine.stream.memcpy_d2d_async(
+                self.gdn_conv[g].as_ptr(),
+                engine.slot.gdn_conv[g].as_ptr(),
+                8192 * 3 * 4,
+            );
+            engine.stream.memcpy_d2d_async(
+                self.gdn_temporal[g].as_ptr(),
+                engine.slot.gdn_temporal[g].as_ptr(),
+                hip::engine::GDN_V_HEADS * hip::engine::GDN_HEAD_DIM * hip::engine::GDN_HEAD_DIM * 2,
+            );
+        }
+        for q in 0..10 {
+            engine.stream.memcpy_d2d_async(
+                self.qsa_k[q].as_ptr(),
+                engine.slot.qsa_k[q].as_ptr(),
+                kv_bytes,
+            );
+            engine.stream.memcpy_d2d_async(
+                self.qsa_v[q].as_ptr(),
+                engine.slot.qsa_v[q].as_ptr(),
+                kv_bytes,
+            );
+        }
+        if let (Some(m), Some(mk), Some(mv)) = (mtp.as_ref(), self.mtp_k.as_ref(), self.mtp_v.as_ref()) {
+            engine.stream.memcpy_d2d_async(mk.as_ptr(), m.k_cache.as_ptr(), kv_bytes);
+            engine.stream.memcpy_d2d_async(mv.as_ptr(), m.v_cache.as_ptr(), kv_bytes);
+        }
+        if let (Some(ple), Some(pc)) = (engine.ple.as_ref(), self.ple_conv.as_ref()) {
+            engine.stream.memcpy_d2d_async(pc.as_ptr(), ple.conv_state.as_ptr(), 8192 * 9 * 4);
+            self.ple_prev2 = ple.prev2;
+        }
+        self.tokens.clear();
+        self.tokens.extend_from_slice(match_tokens);
     }
 
     unsafe fn capture_from_mounted(
@@ -648,6 +697,13 @@ fn serve_http(
         .filter(|&&r| r + 32 <= max_seq)
         .map(|&r| PrefixRungEntry::alloc(r, mtp.is_some(), engine.ple.is_some()))
         .collect();
+    let mut exact_snap: Option<PrefixRungEntry> = if max_seq >= 64 {
+        let mut e = PrefixRungEntry::alloc(EXACT_SNAP_MAX.min(max_seq - 16), mtp.is_some(), engine.ple.is_some());
+        e.rung_len = 0;
+        Some(e)
+    } else {
+        None
+    };
     let mut current_slot = 0usize;
     let mut prefilling: Vec<Option<PrefillJob>> = (0..n_slots).map(|_| None).collect();
     let mut active: Vec<Option<ActiveSlot>> = (0..n_slots).map(|_| None).collect();
@@ -910,17 +966,30 @@ fn serve_http(
                 m.use_shortlist = prompt_oob < 2;
             }
 
-            // Check GPU Prefix Snapshot rungs from largest (4096) down to smallest (1024)
+            // Check Exact-Prefix GPU Snapshot first (bit-exact MTP + KV replay up to 16K!), then 2K..16K rungs
             let mut matched_offset = 0usize;
-            for entry in prefix_rungs.iter().rev() {
-                let r = entry.rung_len;
-                if entry.tokens.len() == r && ids.len() >= r + 16 && ids[..r] == entry.tokens[..] {
+            let mut prefill_s_init = 0.0f64;
+            if let Some(es) = exact_snap.as_ref() {
+                let r = es.rung_len;
+                if r > 0 && es.tokens.len() == r + 1 && ids.len() >= r + 1 && ids[..r + 1] == es.tokens[..] {
                     let t_rst = Instant::now();
-                    unsafe { entry.restore_into_mounted(engine, mtp); }
+                    unsafe { es.restore_into_mounted(engine, mtp); }
                     engine.stream.sync();
                     matched_offset = r;
-                    let _ = t_rst;
-                    break;
+                    prefill_s_init = t_rst.elapsed().as_secs_f64();
+                }
+            }
+            if matched_offset == 0 {
+                for entry in prefix_rungs.iter().rev() {
+                    let r = entry.rung_len;
+                    if entry.tokens.len() == r && ids.len() >= r + 16 && ids[..r] == entry.tokens[..] {
+                        let t_rst = Instant::now();
+                        unsafe { entry.restore_into_mounted(engine, mtp); }
+                        engine.stream.sync();
+                        matched_offset = r;
+                        prefill_s_init = t_rst.elapsed().as_secs_f64();
+                        break;
+                    }
                 }
             }
 
@@ -931,14 +1000,14 @@ fn serve_http(
                 ids,
                 offset: matched_offset,
                 cached_prefix_toks: matched_offset,
-                prefill_s: 0.0,
+                prefill_s: prefill_s_init,
             });
         }
 
         // 2. Interleaved Chunked Prefill:
         //    - When no decode slots are active (cold multi-shard wave), keep advancing the SAME leading slot
-        //      until it finishes so it populates all shared PrefixRungs (1024..8192) FIRST, and latecomer slots
-        //      at offset == 0 dynamically restore the newly populated rungs in ~1ms instead of duplicating prefill!
+        //      until it finishes so it populates all shared PrefixRungs (2048..16384) + ExactSnap FIRST, and latecomer slots
+        //      at offset == 0 dynamically restore the newly populated snapshot in ~1ms instead of duplicating prefill!
         //    - When decode slots ARE active, advance at most ONE 1024-tok prefill chunk per tick so decode never stalls!
         let has_active_decode = active.iter().any(|a| a.is_some());
         let pf_chunk_size = if has_active_decode { SERVE_PF_CHUNK } else { hip::fast_ops::PREFILL_MAX_CHUNK };
@@ -964,18 +1033,31 @@ fn serve_http(
             mount(sidx, &mut current_slot, &mut parked_state, &mut gpu_slots, engine, ws, mtp);
 
             let total = job.ids.len();
-            // Dynamic relay teleport: if any peer slot in this wave just populated a higher matching GPU Prefix Snapshot rung, jump directly to it in ~1ms!
+            // Dynamic relay teleport: if any peer slot in this wave just populated a higher matching GPU Prefix Snapshot, jump directly to it in ~1ms!
+            if let Some(es) = exact_snap.as_ref() {
+                let r = es.rung_len;
+                if r > job.offset && es.tokens.len() == r + 1 && total >= r + 1 && job.ids[..r + 1] == es.tokens[..] {
+                    let t_rst = Instant::now();
+                    unsafe { es.restore_into_mounted(engine, mtp); }
+                    engine.stream.sync();
+                    job.prefill_s += t_rst.elapsed().as_secs_f64();
+                    job.offset = r;
+                    job.cached_prefix_toks = r;
+                }
+            }
             for entry in prefix_rungs.iter().rev() {
                 let r = entry.rung_len;
                 if r > job.offset && entry.tokens.len() == r && total >= r + 16 && job.ids[..r] == entry.tokens[..] {
+                    let t_rst = Instant::now();
                     unsafe { entry.restore_into_mounted(engine, mtp); }
                     engine.stream.sync();
+                    job.prefill_s += t_rst.elapsed().as_secs_f64();
                     job.offset = r;
                     job.cached_prefix_toks = r;
                     break;
                 }
             }
-            // Stop at exact prefix-cache rung boundary (1024/2048/3072/4096) if an unpopulated/different rung lies inside this chunk
+            // Stop at exact prefix-cache rung boundary (2048..16384) if an unpopulated/different rung lies inside this chunk
             let mut next_end = (job.offset + pf_chunk_size).min(total);
             for entry in &prefix_rungs {
                 let r = entry.rung_len;
@@ -986,9 +1068,18 @@ fn serve_http(
                     }
                 }
             }
+            let want_exact_capture = exact_snap.as_ref().map(|es| {
+                total >= 256
+                    && (total - 1) <= es.cap_len
+                    && job.offset < total - 1
+                    && (es.rung_len != total - 1 || es.tokens.len() != total || es.tokens[..] != job.ids[..total])
+            }).unwrap_or(false);
+            if want_exact_capture && next_end == total {
+                next_end = total - 1;
+            }
 
             let t_pf = Instant::now();
-            let cur = unsafe {
+            let mut cur = unsafe {
                 prefill_tokens_range_all(
                     engine,
                     ws,
@@ -1010,6 +1101,27 @@ fn serve_http(
                         engine.stream.sync();
                     }
                 }
+            }
+            // Capture Exact-Prefix GPU Snapshot at (total - 1) and immediately evaluate final token in same tick!
+            if want_exact_capture && job.offset == total - 1 {
+                let t_cap = Instant::now();
+                if let Some(es) = exact_snap.as_mut() {
+                    unsafe { es.capture_dynamic(total - 1, &job.ids[..total], engine, mtp); }
+                    engine.stream.sync();
+                }
+                cur = unsafe {
+                    prefill_tokens_range_all(
+                        engine,
+                        ws,
+                        &job.ids,
+                        total - 1,
+                        total,
+                        None,
+                        if use_spec { mtp.as_mut() } else { None },
+                    )
+                };
+                job.prefill_s += t_cap.elapsed().as_secs_f64();
+                job.offset = total;
             }
 
             if job.offset >= total {

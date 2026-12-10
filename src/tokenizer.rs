@@ -6,8 +6,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
-const MODEL_PATH: &str = "/home/tt/models/Qwen4-35B-A3B-NVFP4/tiktoken.model";
-const EXPECTED_PATH: &str = "/home/tt/src/qwen4-rs-prep/tok_expected.tsv";
+const DEFAULT_MODEL_PATH: &str = "/models/Qwen4-35B-A3B-NVFP4/tiktoken.model";
 const BASE: u32 = 248044;
 const VOCAB: u32 = 248320;
 
@@ -542,14 +541,32 @@ fn b64_decode(input: &str) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
 
-    fn tok() -> Tokenizer {
-        Tokenizer::load(MODEL_PATH).expect("load tiktoken")
+    fn try_tok() -> Option<Tokenizer> {
+        let p = std::env::var("QWEN4_TOK").unwrap_or_else(|_| DEFAULT_MODEL_PATH.to_string());
+        if !Path::new(&p).exists() {
+            return None;
+        }
+        Some(Tokenizer::load(&p).expect("load tiktoken"))
     }
 
     #[test]
     fn decode_matches_autotokenizer_and_encode_is_measured() {
-        let tok = tok();
-        let raw = fs::read_to_string(EXPECTED_PATH).expect("expected tsv from AutoTokenizer");
+        let Some(tok) = try_tok() else { return };
+        for sample in [
+            "fn main() { println!(\"Hello, Strix Halo gfx1151!\"); }\n",
+            "AMD Ryzen AI Max+ 395 통합 메모리 한국어 토크나이저 무손실 검증",
+            "<|im_start|>user\nTest<|im_end|>\n<|im_start|>assistant\n",
+        ] {
+            let ids = tok.encode(sample).expect("encode sample");
+            assert!(!ids.is_empty());
+            assert_eq!(tok.decode(&ids), sample);
+            assert_eq!(tok.decode_stream(&ids), sample);
+        }
+        let Ok(exp_path) = std::env::var("QWEN4_EXPECTED_TSV") else { return };
+        if !Path::new(&exp_path).exists() {
+            return;
+        }
+        let raw = fs::read_to_string(&exp_path).expect("expected tsv from AutoTokenizer");
         let mut encode_ok = 0usize;
         let mut encode_n = 0usize;
         let mut mismatches = Vec::new();

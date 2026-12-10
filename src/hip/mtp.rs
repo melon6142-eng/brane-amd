@@ -563,8 +563,25 @@ impl MtpHip {
                 engine.stream.raw,
             );
         }
-        self.fill_embed(engine, next_tok);
+        self.d_tok_out.as_mut_slice()[0] = next_tok as i32;
         self.d_pos.as_mut_slice()[0] = pos as i32;
+        {
+            let mut pemb_tbl = engine.embed_bf16 as *mut c_void;
+            let mut ptok = self.d_tok_out.as_ptr();
+            let mut pemb = self.d_embed.as_ptr();
+            let mut ppos = self.d_pos.as_ptr();
+            let mut phist = self.d_out_hist.as_ptr();
+            let mut s0: c_int = 0;
+            let mut a_em: [*mut c_void; 6] = [
+                (&mut pemb_tbl as *mut *mut c_void) as *mut c_void,
+                (&mut ptok as *mut *mut c_void) as *mut c_void,
+                (&mut pemb as *mut *mut c_void) as *mut c_void,
+                (&mut ppos as *mut *mut c_void) as *mut c_void,
+                (&mut phist as *mut *mut c_void) as *mut c_void,
+                (&mut s0 as *mut c_int) as *mut c_void,
+            ];
+            self.mtp_embed_step.launch((8, 1, 1), (256, 1, 1), 0, &engine.stream, &mut a_em);
+        }
 
         self.launch_pre_fc_and_attn_hc(engine);
         let pbi = self.d_block_in.as_ptr();
