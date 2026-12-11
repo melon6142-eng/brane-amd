@@ -8,7 +8,7 @@ MODEL="${QWEN4_Q4H:-/dev/shm/qwen4-g34mix.q4h}"
 MTP="${QWEN4_MTP:-/models/qwen4-mtp-1207-g4.q4h}"
 TOKENIZER="${QWEN4_TOK:-/models/Qwen4-35B-A3B-NVFP4/tiktoken.model}"
 PORT="${PORT:-8732}"
-SLOTS="${SLOTS:-4}"
+SLOTS="${SLOTS:-8}"
 MAX_SEQ="${MAX_SEQ:-131072}"
 export DRAFT_VOCAB="${DRAFT_VOCAB:-49152}"
 

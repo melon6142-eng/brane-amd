@@ -9,8 +9,9 @@ use super::engine::{
 use super::{GpuBuf, HipEvent, HipFunction, HipGraphExec, HipModule, HipStream, UnifiedBuf};
 use std::ffi::{c_int, c_void};
 
-pub const PREFILL_MAX_CHUNK: usize = 2048;
-pub const PREFILL_MAX_WMMA_KV: usize = 16384;
+pub const PREFILL_MAX_CHUNK: usize = 4096;
+pub const PREFILL_MAX_WMMA_KV: usize = 4096;
+pub const QSA_TILE_KV: usize = 4096;
 
 pub struct FastKernels {
     pub nvfp4_dequant_bf16: HipFunction,
@@ -152,6 +153,15 @@ pub struct FastKernels {
     pub moe_gu_silu_g4_dedup_m16: HipFunction,
     pub moe_dn_g3_dedup_m16: HipFunction,
     pub moe_dn_g4_dedup_m16: HipFunction,
+    pub build_grouped_routing: HipFunction,
+    pub g4_moe_wmma_gu_silu: HipFunction,
+    pub g3_moe_wmma_gu_silu: HipFunction,
+    pub g4_moe_wmma_down: HipFunction,
+    pub g3_moe_wmma_down: HipFunction,
+    pub qsa_pack_kv_slice: HipFunction,
+    pub qsa_online_softmax_tile: HipFunction,
+    pub qsa_online_acc_o: HipFunction,
+    pub qsa_online_finalize: HipFunction,
 }
 
 impl FastKernels {
@@ -296,6 +306,15 @@ impl FastKernels {
             moe_gu_silu_g4_dedup_m16: m.get_fn("moe_gu_silu_g4_dedup_m16"),
             moe_dn_g3_dedup_m16: m.get_fn("moe_dn_g3_dedup_m16"),
             moe_dn_g4_dedup_m16: m.get_fn("moe_dn_g4_dedup_m16"),
+            build_grouped_routing: m.get_fn("build_grouped_routing_gpu"),
+            g4_moe_wmma_gu_silu: m.get_fn("g4_moe_grouped_wmma_gu_silu"),
+            g3_moe_wmma_gu_silu: m.get_fn("g3_moe_grouped_wmma_gu_silu"),
+            g4_moe_wmma_down: m.get_fn("g4_moe_grouped_wmma_down"),
+            g3_moe_wmma_down: m.get_fn("g3_moe_grouped_wmma_down"),
+            qsa_pack_kv_slice: m.get_fn("qsa_pack_kv_slice_bf16"),
+            qsa_online_softmax_tile: m.get_fn("qsa_online_softmax_tile_bf16"),
+            qsa_online_acc_o: m.get_fn("qsa_online_acc_o_f32"),
+            qsa_online_finalize: m.get_fn("qsa_online_finalize_bf16"),
         }
     }
 }
@@ -349,24 +368,30 @@ pub struct FastWorkspace {
     pub uniq_eids8: UnifiedBuf<i32>,
     pub uniq_slots8: UnifiedBuf<u64>,
     pub pf_tap_ctx: GpuBuf<f32>,    // [4]
-    // Grouped-expert MoE prefill buffers
-    pub grp_offsets: UnifiedBuf<i32>,    // [NUM_EXPERTS + 1]
-    pub grp_tok_idx: UnifiedBuf<i32>,    // [M * TOP_K]
-    pub grp_tok_w: UnifiedBuf<f32>,      // [M * TOP_K]
-    pub tok_to_grp: UnifiedBuf<i32>,     // [M * TOP_K]
-    pub moe_out_grp: UnifiedBuf<f32>,    // [M * TOP_K * HIDDEN]
-    pub bmm_tok_idx: UnifiedBuf<i32>,    // [256 * 160]
-    pub bmm_a_bf16: GpuBuf<u16>,     // [256 * 160 * HIDDEN]
-    pub bmm_g_bf16: GpuBuf<u16>,     // [256 * 160 * MOE_INTER]
-    pub bmm_u_bf16: GpuBuf<u16>,     // [256 * 160 * MOE_INTER]
-    pub bmm_o_bf16: GpuBuf<u16>,     // [256 * 160 * HIDDEN]
+    // Grouped-expert MoE prefill buffers (cached GPU GTT memory!)
+    pub grp_offsets: GpuBuf<i32>,    // [NUM_EXPERTS + 1]
+    pub grp_tok_idx: GpuBuf<i32>,    // [M * TOP_K]
+    pub grp_tok_w: GpuBuf<f32>,      // [M * TOP_K]
+    pub tok_to_grp: GpuBuf<i32>,     // [M * TOP_K]
+    pub moe_out_grp: GpuBuf<f32>,    // [M * TOP_K * HIDDEN]
+    pub moe_inter_bf16: GpuBuf<u16>, // [M * TOP_K * MOE_INTER]
+    pub bmm_tok_idx: GpuBuf<i32>,
+    pub bmm_a_bf16: GpuBuf<u16>,
+    pub bmm_g_bf16: GpuBuf<u16>,
+    pub bmm_u_bf16: GpuBuf<u16>,
+    pub bmm_o_bf16: GpuBuf<u16>,
     pub qsa_q_bf16: GpuBuf<u16>,     // [2, 8, M, 256]
-    pub qsa_k_bf16: GpuBuf<u16>,     // [2, M, 256]
-    pub qsa_v_bf16: GpuBuf<u16>,     // [2, M, 256]
-    pub qsa_s_bf16: GpuBuf<u16>,     // [8 * M, M]
+    pub qsa_k_bf16: GpuBuf<u16>,     // [2, QSA_TILE_KV, 256]
+    pub qsa_v_bf16: GpuBuf<u16>,     // [2, QSA_TILE_KV, 256]
+    pub qsa_s_bf16: GpuBuf<u16>,     // [8 * M, QSA_TILE_KV]
     pub qsa_o_bf16: GpuBuf<u16>,     // [2, 8, M, 256]
-    pub moe_g_bf16: UnifiedBuf<u16>,     // [M * MOE_INTER]
-    pub moe_u_bf16: UnifiedBuf<u16>,     // [M * MOE_INTER]
+    pub qsa_o_tile_bf16: GpuBuf<u16>,// [8 * M, 256]
+    pub qsa_o_acc: GpuBuf<f32>,      // [8 * M, 256]
+    pub qsa_m_run: GpuBuf<f32>,      // [8 * M]
+    pub qsa_l_run: GpuBuf<f32>,      // [8 * M]
+    pub qsa_alpha: GpuBuf<f32>,      // [8 * M]
+    pub moe_g_bf16: GpuBuf<u16>,
+    pub moe_u_bf16: GpuBuf<u16>,
     // Snapshot buffers for exact M=4 GDN state rollback (30 layers, GPU-side UnifiedBuf for 233 GB/s D2D DMA!)
     pub snap_gdn_conv: Vec<GpuBuf<f32>>,
     pub snap_gdn_temporal: Vec<GpuBuf<u16>>,
@@ -376,7 +401,8 @@ pub struct FastWorkspace {
     pub m4_graph_ctx: usize,
     pub m5_graph: Option<HipGraphExec>,
     pub m8_graph: Option<HipGraphExec>,
-    pub commit_graphs: [Option<HipGraphExec>; 7],
+    pub m16_graph: Option<HipGraphExec>,
+    pub commit_graphs: [Option<HipGraphExec>; 15],
     pub aux_stream: HipStream,
     pub ev_mlp_ready: HipEvent,
     pub ev_shared_done: HipEvent,
@@ -395,10 +421,8 @@ pub struct FastWorkspace {
     pub batch_dst_conv: UnifiedBuf<u64>,
     pub batch_src_temp: UnifiedBuf<u64>,
     pub batch_dst_temp: UnifiedBuf<u64>,
-    pub batch_m8_graph: Option<HipGraphExec>,
-    pub batch_m8_key: [usize; 5],
-    pub batch_m16_graph: Option<HipGraphExec>,
-    pub batch_m16_key: [usize; 5],
+    pub batch_m8_graphs: Vec<([usize; 5], HipGraphExec)>,
+    pub batch_m16_graphs: Vec<([usize; 5], HipGraphExec)>,
 }
 
 impl FastWorkspace {
@@ -445,7 +469,7 @@ impl FastWorkspace {
             a_bf16: GpuBuf::<u16>::alloc(m * 8192),
             c_bf16: GpuBuf::<u16>::alloc(m * 12352),
             h_stream: GpuBuf::<f32>::alloc(m * HC_DIM),
-            h_stream_host: UnifiedBuf::<f32>::alloc(m * HC_DIM),
+            h_stream_host: UnifiedBuf::<f32>::alloc(16 * HC_DIM),
             snap_conv_src_ptrs: UnifiedBuf::<u64>::alloc(30),
             snap_conv_dst_ptrs: UnifiedBuf::<u64>::alloc(30),
             snap_temp_src_ptrs: UnifiedBuf::<u64>::alloc(30),
@@ -483,24 +507,30 @@ impl FastWorkspace {
             uniq_slots: GpuBuf::<u32>::alloc(32),
             uniq_eids8: UnifiedBuf::<i32>::alloc(64),
             uniq_slots8: UnifiedBuf::<u64>::alloc(64),
-            pf_tap_ctx: GpuBuf::<f32>::alloc(PREFILL_MAX_CHUNK * 10240),
-            grp_offsets: UnifiedBuf::<i32>::alloc(NUM_EXPERTS + 1),
-            grp_tok_idx: UnifiedBuf::<i32>::alloc(m * TOP_K),
-            grp_tok_w: UnifiedBuf::<f32>::alloc(m * TOP_K),
-            tok_to_grp: UnifiedBuf::<i32>::alloc(m * TOP_K),
-            moe_out_grp: UnifiedBuf::<f32>::alloc(m * TOP_K * HIDDEN),
-            bmm_tok_idx: UnifiedBuf::<i32>::alloc(NUM_EXPERTS * 160),
-            bmm_a_bf16: GpuBuf::<u16>::alloc(NUM_EXPERTS * 160 * HIDDEN),
-            bmm_g_bf16: GpuBuf::<u16>::alloc(NUM_EXPERTS * 160 * MOE_INTER),
-            bmm_u_bf16: GpuBuf::<u16>::alloc(NUM_EXPERTS * 160 * MOE_INTER),
-            bmm_o_bf16: GpuBuf::<u16>::alloc(NUM_EXPERTS * 160 * HIDDEN),
+            pf_tap_ctx: GpuBuf::<f32>::alloc(m * 10240),
+            grp_offsets: GpuBuf::<i32>::alloc(NUM_EXPERTS + 1),
+            grp_tok_idx: GpuBuf::<i32>::alloc(m * TOP_K),
+            grp_tok_w: GpuBuf::<f32>::alloc(16),
+            tok_to_grp: GpuBuf::<i32>::alloc(m * TOP_K),
+            moe_out_grp: GpuBuf::<f32>::alloc(m * TOP_K * HIDDEN),
+            moe_inter_bf16: GpuBuf::<u16>::alloc(m * TOP_K * MOE_INTER),
+            bmm_tok_idx: GpuBuf::<i32>::alloc(16),
+            bmm_a_bf16: GpuBuf::<u16>::alloc(16),
+            bmm_g_bf16: GpuBuf::<u16>::alloc(16),
+            bmm_u_bf16: GpuBuf::<u16>::alloc(16),
+            bmm_o_bf16: GpuBuf::<u16>::alloc(16),
             qsa_q_bf16: GpuBuf::<u16>::alloc(16 * m * 256),
-            qsa_k_bf16: GpuBuf::<u16>::alloc(2 * PREFILL_MAX_WMMA_KV * 256),
-            qsa_v_bf16: GpuBuf::<u16>::alloc(2 * PREFILL_MAX_WMMA_KV * 256),
-            qsa_s_bf16: GpuBuf::<u16>::alloc(8 * m * PREFILL_MAX_WMMA_KV),
+            qsa_k_bf16: GpuBuf::<u16>::alloc(2 * QSA_TILE_KV * 256),
+            qsa_v_bf16: GpuBuf::<u16>::alloc(2 * QSA_TILE_KV * 256),
+            qsa_s_bf16: GpuBuf::<u16>::alloc(8 * m * QSA_TILE_KV),
             qsa_o_bf16: GpuBuf::<u16>::alloc(16 * m * 256),
-            moe_g_bf16: UnifiedBuf::<u16>::alloc(m * MOE_INTER),
-            moe_u_bf16: UnifiedBuf::<u16>::alloc(m * MOE_INTER),
+            qsa_o_tile_bf16: GpuBuf::<u16>::alloc(8 * m * 256),
+            qsa_o_acc: GpuBuf::<f32>::alloc(8 * m * 256),
+            qsa_m_run: GpuBuf::<f32>::alloc(8 * m),
+            qsa_l_run: GpuBuf::<f32>::alloc(8 * m),
+            qsa_alpha: GpuBuf::<f32>::alloc(8 * m),
+            moe_g_bf16: GpuBuf::<u16>::alloc(16),
+            moe_u_bf16: GpuBuf::<u16>::alloc(16),
             snap_gdn_conv,
             snap_gdn_temporal,
             saved_qkvzab_m4,
@@ -509,7 +539,8 @@ impl FastWorkspace {
             m4_graph_ctx: 0,
             m5_graph: None,
             m8_graph: None,
-            commit_graphs: [None, None, None, None, None, None, None],
+            m16_graph: None,
+            commit_graphs: std::array::from_fn(|_| None),
             aux_stream: HipStream::new(),
             ev_mlp_ready: HipEvent::new(),
             ev_shared_done: HipEvent::new(),
@@ -534,10 +565,8 @@ impl FastWorkspace {
             batch_dst_conv: UnifiedBuf::<u64>::alloc(120),
             batch_src_temp: UnifiedBuf::<u64>::alloc(120),
             batch_dst_temp: UnifiedBuf::<u64>::alloc(120),
-            batch_m8_graph: None,
-            batch_m8_key: [0; 5],
-            batch_m16_graph: None,
-            batch_m16_key: [0; 5],
+            batch_m8_graphs: Vec::with_capacity(4),
+            batch_m16_graphs: Vec::with_capacity(4),
         }
     }
 }
@@ -565,7 +594,7 @@ unsafe fn launch_bf16_to_f32(fk: &FastKernels, s: &HipStream, mut src: *mut c_vo
 }
 
 /// Matrix multiply Y[M, N] = X[M, K] @ W[N, K]^T using hipBLASLt BF16 WMMA!
-unsafe fn launch_mat_gemm_blaslt(
+pub(super) unsafe fn launch_mat_gemm_blaslt(
     ws: &mut FastWorkspace,
     s: &HipStream,
     w: MatWeight,
@@ -2040,17 +2069,7 @@ pub unsafe fn step_tokens_m8(
         }
         ws.snap_ptrs_init = true;
     }
-    let h_slice = ws.h_stream_host.as_mut_slice();
-    for m in 0..8 {
-        let emb_row = std::slice::from_raw_parts(engine.embed_bf16.add((tokens[m] as usize) * HIDDEN), HIDDEN);
-        for s in 0..HC_STREAMS {
-            let base = m * HC_DIM + s * HIDDEN;
-            for i in 0..HIDDEN {
-                h_slice[base + i] = f32::from_bits((emb_row[i] as u32) << 16);
-            }
-        }
-    }
-    engine.stream.memcpy_d2d_async(ws.h_stream.as_ptr(), ws.h_stream_host.as_ptr(), 8 * HC_DIM * 4);
+    ws.pf_tok_ids.as_mut_slice()[..8].copy_from_slice(tokens);
 
     if std::env::var("BRANE_NOGRAPH").is_ok() {
         enqueue_m8_body(engine, ws);
@@ -2069,6 +2088,25 @@ pub unsafe fn step_tokens_m8(
 }
 
 unsafe fn enqueue_m8_body(engine: &Qwen4HipEngine, ws: &FastWorkspace) {
+    {
+        let mut pemb_w = engine.embed_bf16 as *mut c_void;
+        let mut ptids = ws.pf_tok_ids.as_ptr();
+        let mut phs = ws.h_stream.as_ptr();
+        let mut nh_i: c_int = HIDDEN as c_int;
+        let mut a_emb: [*mut c_void; 4] = [
+            (&mut pemb_w as *mut *mut c_void) as *mut c_void,
+            (&mut ptids as *mut *mut c_void) as *mut c_void,
+            (&mut phs as *mut *mut c_void) as *mut c_void,
+            (&mut nh_i as *mut c_int) as *mut c_void,
+        ];
+        ws.fk.embed_hc4_batched_f32.launch(
+            (8, ((HIDDEN + 255) / 256) as u32, 1),
+            (256, 1, 1),
+            0,
+            &engine.stream,
+            &mut a_emb,
+        );
+    }
     if let Some(ple) = engine.ple.as_ref() { ple.snapshot(&engine.stream); }
     let mut pcs = ws.snap_conv_src_ptrs.as_ptr();
     let mut pcd = ws.snap_conv_dst_ptrs.as_ptr();
@@ -2131,19 +2169,65 @@ unsafe fn enqueue_m8_body(engine: &Qwen4HipEngine, ws: &FastWorkspace) {
                 ws.fk.gdn_temporal_fast_lds.launch((32, 4, 1), (256, 1, 1), 0, &engine.stream, &mut a_tem);
 
                 let mut pnw = *norm_w;
-                let mut pgo = ws.fk.gdn_gated_f16.as_ptr();
-                let mut a_gat: [*mut c_void; 4] = [
-                    (&mut pco as *mut *mut c_void) as *mut c_void, (&mut pqkv as *mut *mut c_void) as *mut c_void,
-                    (&mut pnw as *mut *mut c_void) as *mut c_void, (&mut pgo as *mut *mut c_void) as *mut c_void,
-                ];
-                ws.fk.gdn_rmsnorm_strided_f16.launch((32, 8, 1), (32, 1, 1), 0, &engine.stream, &mut a_gat);
-
-                launch_mat_fdot2_m8_pre(&ws.fk, &engine.stream, *out_proj, ws.fk.gdn_gated_f16.as_ptr(), ws.gdn_gated.as_ptr(), ws.block_out.as_ptr(), HIDDEN, 4096);
+                if let MatWeight::G4 { mut w, mut scales } = *out_proj {
+                    let mut ph = ws.fk.h256_f16.as_ptr();
+                    let mut a_gat: [*mut c_void; 4] = [
+                        (&mut pco as *mut *mut c_void) as *mut c_void, (&mut pqkv as *mut *mut c_void) as *mut c_void,
+                        (&mut pnw as *mut *mut c_void) as *mut c_void, (&mut ph as *mut *mut c_void) as *mut c_void,
+                    ];
+                    ws.fk.gdn_rmsnorm_h256_f16.launch((16, 8, 1), (32, 1, 1), 0, &engine.stream, &mut a_gat);
+                    let mut py = ws.block_out.as_ptr();
+                    let mut ni: c_int = HIDDEN as c_int;
+                    let mut ki: c_int = 4096;
+                    let mut ag: [*mut c_void; 6] = [
+                        (&mut w as *mut *mut c_void) as *mut c_void, (&mut scales as *mut *mut c_void) as *mut c_void,
+                        (&mut ph as *mut *mut c_void) as *mut c_void, (&mut py as *mut *mut c_void) as *mut c_void,
+                        (&mut ni as *mut c_int) as *mut c_void, (&mut ki as *mut c_int) as *mut c_void,
+                    ];
+                    ws.fk.g4_wave32_fdot2_m8.launch((((HIDDEN + 7) / 8) as u32, 1, 1), (256, 1, 1), 0, &engine.stream, &mut ag);
+                } else {
+                    let mut pgo = ws.fk.gdn_gated_f16.as_ptr();
+                    let mut a_gat: [*mut c_void; 4] = [
+                        (&mut pco as *mut *mut c_void) as *mut c_void, (&mut pqkv as *mut *mut c_void) as *mut c_void,
+                        (&mut pnw as *mut *mut c_void) as *mut c_void, (&mut pgo as *mut *mut c_void) as *mut c_void,
+                    ];
+                    ws.fk.gdn_rmsnorm_strided_f16.launch((32, 8, 1), (32, 1, 1), 0, &engine.stream, &mut a_gat);
+                    launch_mat_fdot2_m8_pre(&ws.fk, &engine.stream, *out_proj, ws.fk.gdn_gated_f16.as_ptr(), ws.gdn_gated.as_ptr(), ws.block_out.as_ptr(), HIDDEN, 4096);
+                }
             }
             AttnWeights::Qsa { qsa_idx, q_proj, k_proj, v_proj, q_norm, k_norm, o_proj, .. } => {
-                launch_mat_fdot2_m8_pre(&ws.fk, &engine.stream, *q_proj, ws.fk.block_in_f16.as_ptr(), ws.block_in.as_ptr(), ws.qsa_qg.as_ptr(), 8192, HIDDEN);
-                launch_mat_fdot2_m8_pre(&ws.fk, &engine.stream, *k_proj, ws.fk.block_in_f16.as_ptr(), ws.block_in.as_ptr(), ws.qsa_k.as_ptr(), 512, HIDDEN);
-                launch_mat_fdot2_m8_pre(&ws.fk, &engine.stream, *v_proj, ws.fk.block_in_f16.as_ptr(), ws.block_in.as_ptr(), ws.qsa_v.as_ptr(), 512, HIDDEN);
+                if let (
+                    MatWeight::G4 { w: mut wq, scales: mut sq },
+                    MatWeight::G4 { w: mut wk, scales: mut sk },
+                    MatWeight::G4 { w: mut wv, scales: mut sv },
+                ) = (*q_proj, *k_proj, *v_proj)
+                {
+                    let mut px = ws.fk.block_in_f16.as_ptr();
+                    let mut ph = ws.fk.h256_f16.as_ptr();
+                    let mut nblk: c_int = (8 * (HIDDEN / 256)) as c_int;
+                    let mut ah: [*mut c_void; 3] = [
+                        (&mut px as *mut *mut c_void) as *mut c_void,
+                        (&mut ph as *mut *mut c_void) as *mut c_void,
+                        (&mut nblk as *mut c_int) as *mut c_void,
+                    ];
+                    ws.fk.fwht256_f16_to_f16.launch((nblk as u32, 1, 1), (32, 1, 1), 0, &engine.stream, &mut ah);
+                    let mut pyq = ws.qsa_qg.as_ptr();
+                    let mut pyk = ws.qsa_k.as_ptr();
+                    let mut pyv = ws.qsa_v.as_ptr();
+                    let mut aqkv: [*mut c_void; 10] = [
+                        (&mut wq as *mut *mut c_void) as *mut c_void, (&mut sq as *mut *mut c_void) as *mut c_void,
+                        (&mut wk as *mut *mut c_void) as *mut c_void, (&mut sk as *mut *mut c_void) as *mut c_void,
+                        (&mut wv as *mut *mut c_void) as *mut c_void, (&mut sv as *mut *mut c_void) as *mut c_void,
+                        (&mut ph as *mut *mut c_void) as *mut c_void,
+                        (&mut pyq as *mut *mut c_void) as *mut c_void, (&mut pyk as *mut *mut c_void) as *mut c_void,
+                        (&mut pyv as *mut *mut c_void) as *mut c_void,
+                    ];
+                    ws.fk.g4_qkv_k2048_m8.launch((160, 1, 1), (256, 1, 1), 0, &engine.stream, &mut aqkv);
+                } else {
+                    launch_mat_fdot2_m8_pre(&ws.fk, &engine.stream, *q_proj, ws.fk.block_in_f16.as_ptr(), ws.block_in.as_ptr(), ws.qsa_qg.as_ptr(), 8192, HIDDEN);
+                    launch_mat_fdot2_m8_pre(&ws.fk, &engine.stream, *k_proj, ws.fk.block_in_f16.as_ptr(), ws.block_in.as_ptr(), ws.qsa_k.as_ptr(), 512, HIDDEN);
+                    launch_mat_fdot2_m8_pre(&ws.fk, &engine.stream, *v_proj, ws.fk.block_in_f16.as_ptr(), ws.block_in.as_ptr(), ws.qsa_v.as_ptr(), 512, HIDDEN);
+                }
 
                 let mut pqr = ws.qsa_qg.as_ptr(); let mut pkr = ws.qsa_k.as_ptr(); let mut pvr = ws.qsa_v.as_ptr();
                 let mut pqn = *q_norm; let mut pkn = *k_norm;
@@ -2194,7 +2278,7 @@ unsafe fn enqueue_m8_body(engine: &Qwen4HipEngine, ws: &FastWorkspace) {
         ws.fk.moe_build_unique_m8.launch((1, 1, 1), (32, 1, 1), 0, &engine.stream, &mut a_bc);
 
         {
-            let mut px = ws.block_in.as_ptr();
+            let mut px = ws.fk.block_in_f16.as_ptr();
             let mut ph = ws.fk.h256_f16.as_ptr();
             let mut nb1: c_int = (8 * (HIDDEN / 256)) as c_int;
             let mut ah1: [*mut c_void; 3] = [
@@ -2202,7 +2286,7 @@ unsafe fn enqueue_m8_body(engine: &Qwen4HipEngine, ws: &FastWorkspace) {
                 (&mut ph as *mut *mut c_void) as *mut c_void,
                 (&mut nb1 as *mut c_int) as *mut c_void,
             ];
-            ws.fk.fwht256_f32_to_f16.launch((nb1 as u32, 1, 1), (32, 1, 1), 0, &engine.stream, &mut ah1);
+            ws.fk.fwht256_f16_to_f16.launch((nb1 as u32, 1, 1), (32, 1, 1), 0, &engine.stream, &mut ah1);
 
             let mut pgp = layer.moe.g_p; let mut pgs = layer.moe.g_s;
             let mut pup = layer.moe.u_p; let mut pus = layer.moe.u_s;
@@ -2241,7 +2325,11 @@ unsafe fn enqueue_m8_body(engine: &Qwen4HipEngine, ws: &FastWorkspace) {
                 (&mut pslots as *mut *mut c_void) as *mut c_void,
                 (&mut n_hidden as *mut c_int) as *mut c_void, (&mut n_inter as *mut c_int) as *mut c_void,
             ];
-            ws.fk.moe_dn_g4_dedup_m8.launch(((HIDDEN / 32) as u32, 64, 1), (256, 1, 1), 0, &engine.stream, &mut a_dn);
+            if layer.moe.dn_fmt == super::engine::MoeFmt::G4 {
+                ws.fk.moe_dn_g4_dedup_m8.launch(((HIDDEN / 32) as u32, 64, 1), (256, 1, 1), 0, &engine.stream, &mut a_dn);
+            } else {
+                ws.fk.moe_dn_g3_dedup_m8.launch(((HIDDEN / 64) as u32, 64, 1), (256, 1, 1), 0, &engine.stream, &mut a_dn);
+            }
             let mut a_r8: [*mut c_void; 3] = [
                 (&mut pslots as *mut *mut c_void) as *mut c_void,
                 (&mut py as *mut *mut c_void) as *mut c_void,
@@ -2255,26 +2343,29 @@ unsafe fn enqueue_m8_body(engine: &Qwen4HipEngine, ws: &FastWorkspace) {
             MatWeight::Nvfp4 { packed: mut sdp, scales: mut sds, ts: mut sdts },
         ) = (layer.moe.shared_gate, layer.moe.shared_up, layer.moe.shared_down) {
             for half in 0..2usize {
-                let mut pxh = (ws.block_in.as_ptr() as *mut f32).add(half * 4 * HIDDEN) as *mut c_void;
-                let mut psg = (ws.shared_g.as_ptr() as *mut f32).add(half * 4 * MOE_INTER) as *mut c_void;
+                let mut pxh_f16 = (ws.fk.block_in_f16.as_ptr() as *mut u16).add(half * 4 * HIDDEN) as *mut c_void;
+                let mut pxh_f32 = (ws.block_in.as_ptr() as *mut f32).add(half * 4 * HIDDEN) as *mut c_void;
+                let mut psgw = layer.moe.shared_gate_w;
+                let mut psg_f16 = (ws.shared_g.as_ptr() as *mut f32).add(half * 4 * MOE_INTER) as *mut c_void;
+                let mut psig = (psg_f16 as *mut u8).add(4 * MOE_INTER * 2) as *mut c_void;
                 let mut pyh = (ws.block_out.as_ptr() as *mut f32).add(half * 4 * HIDDEN) as *mut c_void;
-                let mut a_sgu: [*mut c_void; 10] = [
+                let mut a_sgu: [*mut c_void; 13] = [
                     (&mut sgp as *mut *mut c_void) as *mut c_void, (&mut sgs as *mut *mut c_void) as *mut c_void,
                     (&mut sgts as *mut f32) as *mut c_void, (&mut sup as *mut *mut c_void) as *mut c_void,
                     (&mut sus as *mut *mut c_void) as *mut c_void, (&mut suts as *mut f32) as *mut c_void,
-                    (&mut pxh as *mut *mut c_void) as *mut c_void, (&mut psg as *mut *mut c_void) as *mut c_void,
+                    (&mut pxh_f16 as *mut *mut c_void) as *mut c_void, (&mut pxh_f32 as *mut *mut c_void) as *mut c_void,
+                    (&mut psgw as *mut *mut c_void) as *mut c_void, (&mut psg_f16 as *mut *mut c_void) as *mut c_void,
+                    (&mut psig as *mut *mut c_void) as *mut c_void,
                     (&mut n_inter as *mut c_int) as *mut c_void, (&mut n_hidden as *mut c_int) as *mut c_void,
                 ];
-                ws.fk.shared_gu_silu_m4.launch(((MOE_INTER / 8) as u32, 1, 1), (256, 1, 1), 0, &engine.stream, &mut a_sgu);
-                let mut psgw = layer.moe.shared_gate_w;
-                let mut a_sdn: [*mut c_void; 9] = [
+                ws.fk.shared_gu_silu_f16_m4.launch(((MOE_INTER / 4) as u32, 1, 1), (128, 1, 1), 0, &engine.stream, &mut a_sgu);
+                let mut a_sdn: [*mut c_void; 8] = [
                     (&mut sdp as *mut *mut c_void) as *mut c_void, (&mut sds as *mut *mut c_void) as *mut c_void,
-                    (&mut sdts as *mut f32) as *mut c_void, (&mut psg as *mut *mut c_void) as *mut c_void,
-                    (&mut pxh as *mut *mut c_void) as *mut c_void, (&mut psgw as *mut *mut c_void) as *mut c_void,
-                    (&mut pyh as *mut *mut c_void) as *mut c_void, (&mut n_hidden as *mut c_int) as *mut c_void,
-                    (&mut n_inter as *mut c_int) as *mut c_void,
+                    (&mut sdts as *mut f32) as *mut c_void, (&mut psg_f16 as *mut *mut c_void) as *mut c_void,
+                    (&mut psig as *mut *mut c_void) as *mut c_void, (&mut pyh as *mut *mut c_void) as *mut c_void,
+                    (&mut n_hidden as *mut c_int) as *mut c_void, (&mut n_inter as *mut c_int) as *mut c_void,
                 ];
-                ws.fk.shared_dn_add_m4.launch(((HIDDEN / 16) as u32, 1, 1), (256, 1, 1), 0, &engine.stream, &mut a_sdn);
+                ws.fk.shared_dn_add_f16_m4.launch(((HIDDEN / 16) as u32, 1, 1), (256, 1, 1), 0, &engine.stream, &mut a_sdn);
             }
         }
     }
@@ -2306,21 +2397,644 @@ unsafe fn enqueue_m8_body(engine: &Qwen4HipEngine, ws: &FastWorkspace) {
     ];
     ws.fk.hc_up_mix_m.launch((8, 8, 1), (256, 1, 1), 0, &engine.stream, &mut a_um);
 
-    launch_mat_gemv_m8(&ws.fk, &engine.stream, engine.lm_head, ws.block_in.as_ptr(), ws.logits_m4.as_ptr(), VOCAB_SIZE, HIDDEN);
-    let mut plog = ws.logits_m4.as_ptr();
-    let mut nv = VOCAB_SIZE as c_int;
-    let mut pout = ws.out_toks_m4.as_ptr();
-    let mut a_am: [*mut c_void; 3] = [
-        (&mut plog as *mut *mut c_void) as *mut c_void,
-        (&mut nv as *mut c_int) as *mut c_void,
-        (&mut pout as *mut *mut c_void) as *mut c_void,
-    ];
-    ws.fk.argmax_m.launch((8, 1, 1), (256, 1, 1), 0, &engine.stream, &mut a_am);
+    if let MatWeight::G4 { mut w, mut scales } = engine.lm_head {
+        let mut px = ws.block_in.as_ptr();
+        let mut ph = ws.fk.h256_f16.as_ptr();
+        let mut nblk: c_int = (8 * (HIDDEN / 256)) as c_int;
+        let mut ah: [*mut c_void; 3] = [
+            (&mut px as *mut *mut c_void) as *mut c_void,
+            (&mut ph as *mut *mut c_void) as *mut c_void,
+            (&mut nblk as *mut c_int) as *mut c_void,
+        ];
+        ws.fk.fwht256_f32_to_f16.launch((nblk as u32, 1, 1), (32, 1, 1), 0, &engine.stream, &mut ah);
+        let mut pv = ws.logits_m4.as_ptr();
+        let mut pi = (ws.logits_m4.as_ptr() as *mut f32).add(8 * 160) as *mut c_void;
+        let mut nv = VOCAB_SIZE as c_int;
+        let mut a_lm: [*mut c_void; 6] = [
+            (&mut w as *mut *mut c_void) as *mut c_void,
+            (&mut scales as *mut *mut c_void) as *mut c_void,
+            (&mut ph as *mut *mut c_void) as *mut c_void,
+            (&mut pv as *mut *mut c_void) as *mut c_void,
+            (&mut pi as *mut *mut c_void) as *mut c_void,
+            (&mut nv as *mut c_int) as *mut c_void,
+        ];
+        ws.fk.g4_lm_head_argmax_m8.launch((160, 1, 1), (256, 1, 1), 0, &engine.stream, &mut a_lm);
+        let mut pout = ws.out_toks_m4.as_ptr();
+        let mut a_r: [*mut c_void; 3] = [
+            (&mut pv as *mut *mut c_void) as *mut c_void,
+            (&mut pi as *mut *mut c_void) as *mut c_void,
+            (&mut pout as *mut *mut c_void) as *mut c_void,
+        ];
+        ws.fk.argmax_part160_m4.launch((8, 1, 1), (256, 1, 1), 0, &engine.stream, &mut a_r);
+    } else {
+        launch_mat_gemv_m8(&ws.fk, &engine.stream, engine.lm_head, ws.block_in.as_ptr(), ws.logits_m4.as_ptr(), VOCAB_SIZE, HIDDEN);
+        let mut plog = ws.logits_m4.as_ptr();
+        let mut nv = VOCAB_SIZE as c_int;
+        let mut pout = ws.out_toks_m4.as_ptr();
+        let mut a_am: [*mut c_void; 3] = [
+            (&mut plog as *mut *mut c_void) as *mut c_void,
+            (&mut nv as *mut c_int) as *mut c_void,
+            (&mut pout as *mut *mut c_void) as *mut c_void,
+        ];
+        ws.fk.argmax_m.launch((8, 1, 1), (256, 1, 1), 0, &engine.stream, &mut a_am);
+    }
+}
+
+/// Fast (~0.15 ms) 1-pass batched MTP KV cache sync after an N-gram M=8 verify round!
+/// Populates MTP KV positions `start_pos .. start_pos + n_acc - 1` using exact target multi-streams
+/// `[m.d_multi, ws.h_stream[0], ..., ws.h_stream[n_acc - 2]]` + `accepted_cands[0..n_acc]`,
+/// then sets `m.d_multi = ws.h_stream[n_acc - 1]` so subsequent MTP `draft_3` rounds are 100% warm!
+pub unsafe fn sync_mtp_kv_after_m8(
+    engine: &Qwen4HipEngine,
+    ws: &mut FastWorkspace,
+    m: &mut super::mtp::MtpHip,
+    accepted_cands: &[u32],
+    start_pos: usize,
+    h_row_off: usize,
+) {
+    let n_acc = accepted_cands.len();
+    if n_acc == 0 {
+        return;
+    }
+    let max_rem = m.max_seq.saturating_sub(start_pos);
+    let n_kv = n_acc.min(max_rem);
+    if n_kv > 0 {
+        // Stage [m.d_multi, ws.h_stream[h_row_off .. h_row_off + n_kv - 1]] into ws.qsa_qg[0 .. n_kv * HC_DIM]
+        engine.stream.memcpy_d2d_async(ws.qsa_qg.as_ptr(), m.d_multi.as_ptr(), HC_DIM * 4);
+        if n_kv > 1 {
+            let dst_rest = (ws.qsa_qg.as_ptr() as *mut f32).add(HC_DIM) as *mut c_void;
+            let src_h = (ws.h_stream.as_ptr() as *const f32).add(h_row_off * HC_DIM) as *const c_void;
+            engine.stream.memcpy_d2d_async(dst_rest, src_h, (n_kv - 1) * HC_DIM * 4);
+        }
+        ws.pf_tok_ids.as_mut_slice()[..n_kv].copy_from_slice(&accepted_cands[..n_kv]);
+
+        let mut pemb_w = engine.embed_bf16 as *mut c_void;
+        let mut ptids = ws.pf_tok_ids.as_ptr();
+        let mut pe_out = ws.block_out.as_ptr();
+        let mut nh_i: c_int = HIDDEN as c_int;
+        let mut a_emb: [*mut c_void; 4] = [
+            (&mut pemb_w as *mut *mut c_void) as *mut c_void,
+            (&mut ptids as *mut *mut c_void) as *mut c_void,
+            (&mut pe_out as *mut *mut c_void) as *mut c_void,
+            (&mut nh_i as *mut c_int) as *mut c_void,
+        ];
+        ws.fk.embed_bf16_to_f32_batched.launch(
+            (n_kv as u32, ((HIDDEN + 255) / 256) as u32, 1),
+            (256, 1, 1),
+            0,
+            &engine.stream,
+            &mut a_emb,
+        );
+
+        let mut eps: f32 = 1e-6;
+        let mut g1: c_int = 1;
+        let mut pwe = m.pre_fc_norm_emb.as_ptr();
+        let mut pen = ws.qsa_attn.as_ptr();
+        let mut a_ne: [*mut c_void; 6] = [
+            (&mut pe_out as *mut *mut c_void) as *mut c_void,
+            (&mut pwe as *mut *mut c_void) as *mut c_void,
+            (&mut pen as *mut *mut c_void) as *mut c_void,
+            (&mut nh_i as *mut c_int) as *mut c_void,
+            (&mut eps as *mut f32) as *mut c_void,
+            (&mut g1 as *mut c_int) as *mut c_void,
+        ];
+        ws.fk.rmsnorm_batched_f32.launch((n_kv as u32, 1, 1), (256, 1, 1), 0, &engine.stream, &mut a_ne);
+        launch_mat_gemm_blaslt(ws, &engine.stream, m.fc_emb, ws.qsa_attn.as_ptr(), ws.block_out.as_ptr(), n_kv, HIDDEN, HIDDEN);
+
+        let mut pm_in = ws.qsa_qg.as_ptr();
+        let mut pwh = m.pre_fc_norm_hid.as_ptr();
+        let mut phn = ws.xn.as_ptr();
+        let mut n8192: c_int = HC_DIM as c_int;
+        let mut a_nh: [*mut c_void; 6] = [
+            (&mut pm_in as *mut *mut c_void) as *mut c_void,
+            (&mut pwh as *mut *mut c_void) as *mut c_void,
+            (&mut phn as *mut *mut c_void) as *mut c_void,
+            (&mut n8192 as *mut c_int) as *mut c_void,
+            (&mut eps as *mut f32) as *mut c_void,
+            (&mut g1 as *mut c_int) as *mut c_void,
+        ];
+        ws.fk.rmsnorm_batched_f32.launch((n_kv as u32, 1, 1), (256, 1, 1), 0, &engine.stream, &mut a_nh);
+        launch_mat_gemm_blaslt(ws, &engine.stream, m.fc_hid, ws.xn.as_ptr(), ws.hc_gate.as_ptr(), 4 * n_kv, HIDDEN, HIDDEN);
+
+        let mut ph_fc = ws.hc_gate.as_ptr();
+        let mut pe_fc = ws.block_out.as_ptr();
+        let mut pnull: *mut c_void = std::ptr::null_mut();
+        let mut pnw = m.attn_hc.norm;
+        let mut pxn = ws.xn.as_ptr();
+        let mut hp1: c_int = 1;
+        let mut a_hc: [*mut c_void; 7] = [
+            (&mut ph_fc as *mut *mut c_void) as *mut c_void,
+            (&mut pe_fc as *mut *mut c_void) as *mut c_void,
+            (&mut pnull as *mut *mut c_void) as *mut c_void,
+            (&mut pnw as *mut *mut c_void) as *mut c_void,
+            (&mut ph_fc as *mut *mut c_void) as *mut c_void,
+            (&mut pxn as *mut *mut c_void) as *mut c_void,
+            (&mut hp1 as *mut c_int) as *mut c_void,
+        ];
+        engine.k.hc_combine_norm.launch(((4 * n_kv) as u32, 1, 1), (128, 1, 1), 0, &engine.stream, &mut a_hc);
+        launch_mat_gemm_blaslt(ws, &engine.stream, m.attn_hc.down, pxn, ws.hc_lowrank.as_ptr(), n_kv, HC_RANK, HC_DIM);
+        let mut plr = ws.hc_lowrank.as_ptr();
+        let mut a_ls: [*mut c_void; 1] = [(&mut plr as *mut *mut c_void) as *mut c_void];
+        ws.fk.hc_lowrank_silu_m.launch((n_kv as u32, 1, 1), (256, 1, 1), 0, &engine.stream, &mut a_ls);
+        launch_mat_gemm_blaslt(ws, &engine.stream, m.attn_hc.up, ws.hc_lowrank.as_ptr(), ws.hc_gate.as_ptr(), n_kv, HC_DIM, HC_RANK);
+        let mut pg = ws.hc_gate.as_ptr();
+        let mut pbi = ws.block_in.as_ptr();
+        let mut a_um: [*mut c_void; 3] = [
+            (&mut pg as *mut *mut c_void) as *mut c_void,
+            (&mut pxn as *mut *mut c_void) as *mut c_void,
+            (&mut pbi as *mut *mut c_void) as *mut c_void,
+        ];
+        ws.fk.hc_up_mix_m.launch((8, n_kv as u32, 1), (256, 1, 1), 0, &engine.stream, &mut a_um);
+
+        launch_mat_gemm_blaslt(ws, &engine.stream, m.k_proj, ws.block_in.as_ptr(), ws.qsa_k.as_ptr(), n_kv, 512, HIDDEN);
+        launch_mat_gemm_blaslt(ws, &engine.stream, m.v_proj, ws.block_in.as_ptr(), ws.qsa_v.as_ptr(), n_kv, 512, HIDDEN);
+
+        let mut pqr = ws.qsa_qg.as_ptr();
+        let mut pkr = ws.qsa_k.as_ptr();
+        let mut pvr = ws.qsa_v.as_ptr();
+        let mut pqn = m.q_norm.as_ptr();
+        let mut pkn = m.k_norm.as_ptr();
+        let mut pcos = engine.rope.cos.as_ptr();
+        let mut psin = engine.rope.sin.as_ptr();
+        let mut pqp = ws.qsa_q_post.as_ptr();
+        let mut pkc = m.k_cache.as_ptr();
+        let mut pvc = m.v_cache.as_ptr();
+        let mut sp_i = start_pos as c_int;
+        let mut a_rk: [*mut c_void; 11] = [
+            (&mut pqr as *mut *mut c_void) as *mut c_void,
+            (&mut pkr as *mut *mut c_void) as *mut c_void,
+            (&mut pvr as *mut *mut c_void) as *mut c_void,
+            (&mut pqn as *mut *mut c_void) as *mut c_void,
+            (&mut pkn as *mut *mut c_void) as *mut c_void,
+            (&mut pcos as *mut *mut c_void) as *mut c_void,
+            (&mut psin as *mut *mut c_void) as *mut c_void,
+            (&mut pqp as *mut *mut c_void) as *mut c_void,
+            (&mut pkc as *mut *mut c_void) as *mut c_void,
+            (&mut pvc as *mut *mut c_void) as *mut c_void,
+            (&mut sp_i as *mut c_int) as *mut c_void,
+        ];
+        ws.fk.qsa_qk_norm_rope_kv_m.launch((18, n_kv as u32, 1), (32, 1, 1), 0, &engine.stream, &mut a_rk);
+    }
+    let m_last = (ws.h_stream.as_ptr() as *const f32).add((h_row_off + n_acc - 1) * HC_DIM) as *const c_void;
+    m.set_multi_from_dev(engine, m_last);
 }
 
 pub unsafe fn commit_m8(engine: &mut Qwen4HipEngine, ws: &mut FastWorkspace, n_acc: usize) {
     assert!(n_acc >= 1 && n_acc <= 8);
     if n_acc < 8 {
+        let gidx = n_acc - 1;
+        if ws.commit_graphs[gidx].is_none() {
+            let mut m_acc = n_acc as c_int;
+            engine.stream.begin_capture();
+            let mut pcs = ws.snap_conv_dst_ptrs.as_ptr();
+            let mut pcd = ws.snap_conv_src_ptrs.as_ptr();
+            let mut pts = ws.snap_temp_dst_ptrs.as_ptr();
+            let mut ptd = ws.snap_temp_src_ptrs.as_ptr();
+            let mut a_sn: [*mut c_void; 4] = [
+                (&mut pcs as *mut *mut c_void) as *mut c_void,
+                (&mut pcd as *mut *mut c_void) as *mut c_void,
+                (&mut pts as *mut *mut c_void) as *mut c_void,
+                (&mut ptd as *mut *mut c_void) as *mut c_void,
+            ];
+            ws.fk.snap_gdn_all.launch((30, 64, 1), (256, 1, 1), 0, &engine.stream, &mut a_sn);
+
+            for layer in &engine.layers {
+                if let AttnWeights::Gdn { gdn_idx, w_conv, a_log, dt_bias, .. } = &layer.attn {
+                    let mut pqkv = ws.saved_qkvzab_m4[*gdn_idx].as_ptr();
+                    let mut pwc = *w_conv;
+                    let mut pcs_l = engine.slot.gdn_conv[*gdn_idx].as_ptr();
+                    let mut pqn = ws.qn.as_ptr();
+                    let mut pkn = ws.kn.as_ptr();
+                    let mut pvv = ws.vv.as_ptr();
+                    let mut a_conv: [*mut c_void; 7] = [
+                        (&mut pqkv as *mut *mut c_void) as *mut c_void, (&mut pwc as *mut *mut c_void) as *mut c_void,
+                        (&mut pcs_l as *mut *mut c_void) as *mut c_void, (&mut pqn as *mut *mut c_void) as *mut c_void,
+                        (&mut pkn as *mut *mut c_void) as *mut c_void, (&mut pvv as *mut *mut c_void) as *mut c_void,
+                        (&mut m_acc as *mut c_int) as *mut c_void,
+                    ];
+                    ws.fk.gdn_conv_qk_strided.launch((64, 1, 1), (32, 1, 1), 0, &engine.stream, &mut a_conv);
+
+                    let mut pal = *a_log;
+                    let mut pdt = *dt_bias;
+                    let mut ptem = engine.slot.gdn_temporal[*gdn_idx].as_ptr();
+                    let mut pco = ws.gdn_core.as_ptr();
+                    let mut a_tem: [*mut c_void; 9] = [
+                        (&mut pqn as *mut *mut c_void) as *mut c_void, (&mut pkn as *mut *mut c_void) as *mut c_void,
+                        (&mut pvv as *mut *mut c_void) as *mut c_void, (&mut pqkv as *mut *mut c_void) as *mut c_void,
+                        (&mut pal as *mut *mut c_void) as *mut c_void, (&mut pdt as *mut *mut c_void) as *mut c_void,
+                        (&mut ptem as *mut *mut c_void) as *mut c_void, (&mut pco as *mut *mut c_void) as *mut c_void,
+                        (&mut m_acc as *mut c_int) as *mut c_void,
+                    ];
+                    ws.fk.gdn_temporal_fast_lds.launch((32, 4, 1), (256, 1, 1), 0, &engine.stream, &mut a_tem);
+                }
+            }
+            ws.commit_graphs[gidx] = Some(engine.stream.end_capture());
+        }
+        ws.commit_graphs[gidx].as_ref().unwrap().launch(&engine.stream);
+        engine.stream.sync();
+    }
+    engine.slot.pos = ws.last_start_pos + n_acc;
+}
+
+/// Lossless Single-Slot M=16 Greedy Target Verification (HipGraphExec-captured)!
+/// Powers Gear 3 of the Dynamic M=4 <-> M=8 <-> M=16 Auto-Transmission for zero-draft-cost N-gram spans.
+pub unsafe fn step_tokens_m16(
+    engine: &mut Qwen4HipEngine,
+    ws: &mut FastWorkspace,
+    tokens: &[u32; 16],
+) -> [u32; 16] {
+    let start_pos = engine.slot.pos;
+    ws.last_start_pos = start_pos;
+    engine.d_pos.as_mut_slice()[0] = start_pos as i32;
+
+    if let Some(ple) = engine.ple.as_mut() { ple.fill_ple_vecs(tokens, false); }
+    if !ws.snap_ptrs_init {
+        for g in 0..30 {
+            ws.snap_conv_src_ptrs.as_mut_slice()[g] = engine.slot.gdn_conv[g].as_ptr() as u64;
+            ws.snap_conv_dst_ptrs.as_mut_slice()[g] = ws.snap_gdn_conv[g].as_ptr() as u64;
+            ws.snap_temp_src_ptrs.as_mut_slice()[g] = engine.slot.gdn_temporal[g].as_ptr() as u64;
+            ws.snap_temp_dst_ptrs.as_mut_slice()[g] = ws.snap_gdn_temporal[g].as_ptr() as u64;
+        }
+        ws.snap_ptrs_init = true;
+    }
+    ws.pf_tok_ids.as_mut_slice()[..16].copy_from_slice(tokens);
+
+    if std::env::var("BRANE_NOGRAPH").is_ok() {
+        enqueue_m16_body(engine, ws);
+    } else {
+        if ws.m16_graph.is_none() {
+            engine.stream.begin_capture();
+            enqueue_m16_body(engine, ws);
+            ws.m16_graph = Some(engine.stream.end_capture());
+        }
+        ws.m16_graph.as_ref().unwrap().launch(&engine.stream);
+    }
+    engine.stream.sync();
+
+    let s = ws.out_toks_m4.as_slice();
+    let mut out = [0u32; 16];
+    for i in 0..16 {
+        out[i] = s[i] as u32;
+    }
+    out
+}
+
+unsafe fn enqueue_m16_body(engine: &Qwen4HipEngine, ws: &FastWorkspace) {
+    {
+        let mut pemb_w = engine.embed_bf16 as *mut c_void;
+        let mut ptids = ws.pf_tok_ids.as_ptr();
+        let mut phs = ws.h_stream.as_ptr();
+        let mut nh_i: c_int = HIDDEN as c_int;
+        let mut a_emb: [*mut c_void; 4] = [
+            (&mut pemb_w as *mut *mut c_void) as *mut c_void,
+            (&mut ptids as *mut *mut c_void) as *mut c_void,
+            (&mut phs as *mut *mut c_void) as *mut c_void,
+            (&mut nh_i as *mut c_int) as *mut c_void,
+        ];
+        ws.fk.embed_hc4_batched_f32.launch(
+            (16, ((HIDDEN + 255) / 256) as u32, 1),
+            (256, 1, 1),
+            0,
+            &engine.stream,
+            &mut a_emb,
+        );
+    }
+    if let Some(ple) = engine.ple.as_ref() { ple.snapshot(&engine.stream); }
+    let mut pcs = ws.snap_conv_src_ptrs.as_ptr();
+    let mut pcd = ws.snap_conv_dst_ptrs.as_ptr();
+    let mut pts = ws.snap_temp_src_ptrs.as_ptr();
+    let mut ptd = ws.snap_temp_dst_ptrs.as_ptr();
+    let mut a_sn: [*mut c_void; 4] = [
+        (&mut pcs as *mut *mut c_void) as *mut c_void,
+        (&mut pcd as *mut *mut c_void) as *mut c_void,
+        (&mut pts as *mut *mut c_void) as *mut c_void,
+        (&mut ptd as *mut *mut c_void) as *mut c_void,
+    ];
+    ws.fk.snap_gdn_all.launch((30, 64, 1), (256, 1, 1), 0, &engine.stream, &mut a_sn);
+
+    let mut has_prev: c_int = 0;
+    let mut m_sixteen: c_int = 16;
+    let mut pdpos = engine.d_pos.as_ptr();
+    let mut n_inter: c_int = MOE_INTER as c_int;
+    let mut n_hidden: c_int = HIDDEN as c_int;
+
+    for (lidx, layer) in engine.layers.iter().enumerate() {
+        if lidx == 1 {
+            if let Some(ple) = engine.ple.as_ref() {
+                ple.apply_layer1(&engine.k, Some(&ws.fk), &engine.stream, ws.h_stream.as_ptr(), ws.block_out.as_ptr(), ws.inj.as_ptr(), 16);
+                has_prev = 0;
+            }
+        }
+        run_hc_batched(engine, ws, &layer.attn_hc, 16, has_prev);
+        has_prev = 1;
+
+        match &layer.attn {
+            AttnWeights::Gdn { gdn_idx, in_qkv, w_conv, a_log, dt_bias, norm_w, out_proj, .. } => {
+                let qkv_ptr = ws.saved_qkvzab_m4[*gdn_idx].as_ptr();
+                launch_mat_fdot2_m16_pre(&ws.fk, &engine.stream, *in_qkv, ws.fk.block_in_f16.as_ptr(), ws.block_in.as_ptr(), qkv_ptr, 12352, HIDDEN);
+
+                let mut pqkv = qkv_ptr;
+                let mut pwc = *w_conv;
+                let mut pcs_l = engine.slot.gdn_conv[*gdn_idx].as_ptr();
+                let mut pqn = ws.qn.as_ptr();
+                let mut pkn = ws.kn.as_ptr();
+                let mut pvv = ws.vv.as_ptr();
+                let mut a_conv: [*mut c_void; 7] = [
+                    (&mut pqkv as *mut *mut c_void) as *mut c_void, (&mut pwc as *mut *mut c_void) as *mut c_void,
+                    (&mut pcs_l as *mut *mut c_void) as *mut c_void, (&mut pqn as *mut *mut c_void) as *mut c_void,
+                    (&mut pkn as *mut *mut c_void) as *mut c_void, (&mut pvv as *mut *mut c_void) as *mut c_void,
+                    (&mut m_sixteen as *mut c_int) as *mut c_void,
+                ];
+                ws.fk.gdn_conv_qk_strided.launch((64, 1, 1), (32, 1, 1), 0, &engine.stream, &mut a_conv);
+
+                let mut pal = *a_log;
+                let mut pdt = *dt_bias;
+                let mut ptem = engine.slot.gdn_temporal[*gdn_idx].as_ptr();
+                let mut pco = ws.gdn_core.as_ptr();
+                let mut a_tem: [*mut c_void; 9] = [
+                    (&mut pqn as *mut *mut c_void) as *mut c_void, (&mut pkn as *mut *mut c_void) as *mut c_void,
+                    (&mut pvv as *mut *mut c_void) as *mut c_void, (&mut pqkv as *mut *mut c_void) as *mut c_void,
+                    (&mut pal as *mut *mut c_void) as *mut c_void, (&mut pdt as *mut *mut c_void) as *mut c_void,
+                    (&mut ptem as *mut *mut c_void) as *mut c_void, (&mut pco as *mut *mut c_void) as *mut c_void,
+                    (&mut m_sixteen as *mut c_int) as *mut c_void,
+                ];
+                ws.fk.gdn_temporal_fast_lds.launch((32, 4, 1), (256, 1, 1), 0, &engine.stream, &mut a_tem);
+
+                let mut pnw = *norm_w;
+                if let MatWeight::G4 { mut w, mut scales } = *out_proj {
+                    let mut ph = ws.fk.h256_f16.as_ptr();
+                    let mut a_gat: [*mut c_void; 4] = [
+                        (&mut pco as *mut *mut c_void) as *mut c_void, (&mut pqkv as *mut *mut c_void) as *mut c_void,
+                        (&mut pnw as *mut *mut c_void) as *mut c_void, (&mut ph as *mut *mut c_void) as *mut c_void,
+                    ];
+                    ws.fk.gdn_rmsnorm_h256_f16.launch((16, 16, 1), (32, 1, 1), 0, &engine.stream, &mut a_gat);
+                    let mut py = ws.block_out.as_ptr();
+                    let mut ni: c_int = HIDDEN as c_int;
+                    let mut ki: c_int = 4096;
+                    let mut ag: [*mut c_void; 6] = [
+                        (&mut w as *mut *mut c_void) as *mut c_void, (&mut scales as *mut *mut c_void) as *mut c_void,
+                        (&mut ph as *mut *mut c_void) as *mut c_void, (&mut py as *mut *mut c_void) as *mut c_void,
+                        (&mut ni as *mut c_int) as *mut c_void, (&mut ki as *mut c_int) as *mut c_void,
+                    ];
+                    ws.fk.g4_wave32_fdot2_m16.launch((((HIDDEN + 7) / 8) as u32, 1, 1), (256, 1, 1), 0, &engine.stream, &mut ag);
+                } else {
+                    let mut pgo = ws.fk.gdn_gated_f16.as_ptr();
+                    let mut a_gat: [*mut c_void; 4] = [
+                        (&mut pco as *mut *mut c_void) as *mut c_void, (&mut pqkv as *mut *mut c_void) as *mut c_void,
+                        (&mut pnw as *mut *mut c_void) as *mut c_void, (&mut pgo as *mut *mut c_void) as *mut c_void,
+                    ];
+                    ws.fk.gdn_rmsnorm_strided_f16.launch((32, 16, 1), (32, 1, 1), 0, &engine.stream, &mut a_gat);
+                    launch_mat_fdot2_m16_pre(&ws.fk, &engine.stream, *out_proj, ws.fk.gdn_gated_f16.as_ptr(), ws.gdn_gated.as_ptr(), ws.block_out.as_ptr(), HIDDEN, 4096);
+                }
+            }
+            AttnWeights::Qsa { qsa_idx, q_proj, k_proj, v_proj, q_norm, k_norm, o_proj, .. } => {
+                if let (
+                    MatWeight::G4 { w: mut wq, scales: mut sq },
+                    MatWeight::G4 { w: mut wk, scales: mut sk },
+                    MatWeight::G4 { w: mut wv, scales: mut sv },
+                ) = (*q_proj, *k_proj, *v_proj)
+                {
+                    let mut px = ws.fk.block_in_f16.as_ptr();
+                    let mut ph = ws.fk.h256_f16.as_ptr();
+                    let mut nblk: c_int = (16 * (HIDDEN / 256)) as c_int;
+                    let mut ah: [*mut c_void; 3] = [
+                        (&mut px as *mut *mut c_void) as *mut c_void,
+                        (&mut ph as *mut *mut c_void) as *mut c_void,
+                        (&mut nblk as *mut c_int) as *mut c_void,
+                    ];
+                    ws.fk.fwht256_f16_to_f16.launch((nblk as u32, 1, 1), (32, 1, 1), 0, &engine.stream, &mut ah);
+                    let mut pyq = ws.qsa_qg.as_ptr();
+                    let mut pyk = ws.qsa_k.as_ptr();
+                    let mut pyv = ws.qsa_v.as_ptr();
+                    let mut aqkv: [*mut c_void; 10] = [
+                        (&mut wq as *mut *mut c_void) as *mut c_void, (&mut sq as *mut *mut c_void) as *mut c_void,
+                        (&mut wk as *mut *mut c_void) as *mut c_void, (&mut sk as *mut *mut c_void) as *mut c_void,
+                        (&mut wv as *mut *mut c_void) as *mut c_void, (&mut sv as *mut *mut c_void) as *mut c_void,
+                        (&mut ph as *mut *mut c_void) as *mut c_void,
+                        (&mut pyq as *mut *mut c_void) as *mut c_void, (&mut pyk as *mut *mut c_void) as *mut c_void,
+                        (&mut pyv as *mut *mut c_void) as *mut c_void,
+                    ];
+                    ws.fk.g4_qkv_k2048_m16.launch((160, 1, 1), (256, 1, 1), 0, &engine.stream, &mut aqkv);
+                } else {
+                    launch_mat_fdot2_m16_pre(&ws.fk, &engine.stream, *q_proj, ws.fk.block_in_f16.as_ptr(), ws.block_in.as_ptr(), ws.qsa_qg.as_ptr(), 8192, HIDDEN);
+                    launch_mat_fdot2_m16_pre(&ws.fk, &engine.stream, *k_proj, ws.fk.block_in_f16.as_ptr(), ws.block_in.as_ptr(), ws.qsa_k.as_ptr(), 512, HIDDEN);
+                    launch_mat_fdot2_m16_pre(&ws.fk, &engine.stream, *v_proj, ws.fk.block_in_f16.as_ptr(), ws.block_in.as_ptr(), ws.qsa_v.as_ptr(), 512, HIDDEN);
+                }
+
+                let mut pqr = ws.qsa_qg.as_ptr(); let mut pkr = ws.qsa_k.as_ptr(); let mut pvr = ws.qsa_v.as_ptr();
+                let mut pqn = *q_norm; let mut pkn = *k_norm;
+                let mut pcos = engine.rope.cos.as_ptr(); let mut psin = engine.rope.sin.as_ptr();
+                let mut pqp = ws.qsa_q_post.as_ptr();
+                let mut pkc = engine.slot.qsa_k[*qsa_idx].as_ptr();
+                let mut pvc = engine.slot.qsa_v[*qsa_idx].as_ptr();
+                let mut a_rk: [*mut c_void; 11] = [
+                    (&mut pqr as *mut *mut c_void) as *mut c_void, (&mut pkr as *mut *mut c_void) as *mut c_void,
+                    (&mut pvr as *mut *mut c_void) as *mut c_void, (&mut pqn as *mut *mut c_void) as *mut c_void,
+                    (&mut pkn as *mut *mut c_void) as *mut c_void, (&mut pcos as *mut *mut c_void) as *mut c_void,
+                    (&mut psin as *mut *mut c_void) as *mut c_void, (&mut pqp as *mut *mut c_void) as *mut c_void,
+                    (&mut pkc as *mut *mut c_void) as *mut c_void, (&mut pvc as *mut *mut c_void) as *mut c_void,
+                    (&mut pdpos as *mut *mut c_void) as *mut c_void,
+                ];
+                ws.fk.qsa_qk_norm_rope_kv_m_dyn.launch((18, 16, 1), (32, 1, 1), 0, &engine.stream, &mut a_rk);
+
+                let mut pao = ws.qsa_attn.as_ptr();
+                let mut a_qa: [*mut c_void; 6] = [
+                    (&mut pqp as *mut *mut c_void) as *mut c_void, (&mut pqr as *mut *mut c_void) as *mut c_void,
+                    (&mut pkc as *mut *mut c_void) as *mut c_void, (&mut pvc as *mut *mut c_void) as *mut c_void,
+                    (&mut pao as *mut *mut c_void) as *mut c_void, (&mut pdpos as *mut *mut c_void) as *mut c_void,
+                ];
+                ws.fk.qsa_causal_attn_m_dyn.launch((16, 16, 1), (256, 1, 1), 0, &engine.stream, &mut a_qa);
+                launch_mat_gemv_m16(&ws.fk, &engine.stream, *o_proj, ws.qsa_attn.as_ptr(), ws.block_out.as_ptr(), HIDDEN, 4096);
+            }
+        }
+
+        run_hc_batched(engine, ws, &layer.mlp_hc, 16, 1);
+        launch_mat_gemv_m16(&ws.fk, &engine.stream, MatWeight::Bf16(layer.moe.router), ws.block_in.as_ptr(), ws.router_logits.as_ptr(), NUM_EXPERTS, HIDDEN);
+        let mut prl = ws.router_logits.as_ptr();
+        let mut pei = ws.expert_ids.as_ptr();
+        let mut pew = ws.top8_w.as_ptr();
+        let mut a_t8: [*mut c_void; 3] = [
+            (&mut prl as *mut *mut c_void) as *mut c_void,
+            (&mut pei as *mut *mut c_void) as *mut c_void,
+            (&mut pew as *mut *mut c_void) as *mut c_void,
+        ];
+        ws.fk.topk8_softmax_m.launch((16, 1, 1), (256, 1, 1), 0, &engine.stream, &mut a_t8);
+
+        let mut pce = ws.uniq_eids16.as_ptr();
+        let mut pct_lo = ws.uniq_slots16_lo.as_ptr();
+        let mut pct_hi = ws.uniq_slots16_hi.as_ptr();
+        let mut a_bc: [*mut c_void; 4] = [
+            (&mut pei as *mut *mut c_void) as *mut c_void,
+            (&mut pce as *mut *mut c_void) as *mut c_void,
+            (&mut pct_lo as *mut *mut c_void) as *mut c_void,
+            (&mut pct_hi as *mut *mut c_void) as *mut c_void,
+        ];
+        ws.fk.moe_build_unique_m16.launch((1, 1, 1), (32, 1, 1), 0, &engine.stream, &mut a_bc);
+
+        let mut px = ws.fk.block_in_f16.as_ptr();
+        let mut ph = ws.fk.h256_f16.as_ptr();
+        let mut nb1: c_int = (16 * (HIDDEN / 256)) as c_int;
+        let mut ah1: [*mut c_void; 3] = [
+            (&mut px as *mut *mut c_void) as *mut c_void,
+            (&mut ph as *mut *mut c_void) as *mut c_void,
+            (&mut nb1 as *mut c_int) as *mut c_void,
+        ];
+        ws.fk.fwht256_f16_to_f16.launch((nb1 as u32, 1, 1), (32, 1, 1), 0, &engine.stream, &mut ah1);
+
+        let mut pgp = layer.moe.g_p; let mut pgs = layer.moe.g_s;
+        let mut pup = layer.moe.u_p; let mut pus = layer.moe.u_s;
+        let mut pinter = ws.moe_inter.as_ptr();
+        let mut a_gu: [*mut c_void; 11] = [
+            (&mut pgp as *mut *mut c_void) as *mut c_void, (&mut pgs as *mut *mut c_void) as *mut c_void,
+            (&mut pup as *mut *mut c_void) as *mut c_void, (&mut pus as *mut *mut c_void) as *mut c_void,
+            (&mut pce as *mut *mut c_void) as *mut c_void, (&mut pct_lo as *mut *mut c_void) as *mut c_void,
+            (&mut pct_hi as *mut *mut c_void) as *mut c_void,
+            (&mut ph as *mut *mut c_void) as *mut c_void, (&mut pinter as *mut *mut c_void) as *mut c_void,
+            (&mut n_inter as *mut c_int) as *mut c_void, (&mut n_hidden as *mut c_int) as *mut c_void,
+        ];
+        if layer.moe.gu_fmt == super::engine::MoeFmt::G4 {
+            ws.fk.moe_gu_silu_g4_dedup_m16.launch(((MOE_INTER / 8) as u32, 128, 1), (256, 1, 1), 0, &engine.stream, &mut a_gu);
+        } else {
+            ws.fk.moe_gu_silu_g3_dedup_m16.launch(((MOE_INTER / 8) as u32, 128, 1), (256, 1, 1), 0, &engine.stream, &mut a_gu);
+        }
+
+        let mut nb2: c_int = (128 * (MOE_INTER / 256)) as c_int;
+        let mut ah2: [*mut c_void; 3] = [
+            (&mut pinter as *mut *mut c_void) as *mut c_void,
+            (&mut ph as *mut *mut c_void) as *mut c_void,
+            (&mut nb2 as *mut c_int) as *mut c_void,
+        ];
+        ws.fk.fwht256_f32_to_f16.launch((nb2 as u32, 1, 1), (32, 1, 1), 0, &engine.stream, &mut ah2);
+
+        let mut pslots = ws.fk.moe_slot_out.as_ptr();
+        let mut py = ws.block_out.as_ptr();
+        let mut pdp = layer.moe.d_p; let mut pds = layer.moe.d_s;
+        let mut a_dn: [*mut c_void; 10] = [
+            (&mut pdp as *mut *mut c_void) as *mut c_void, (&mut pds as *mut *mut c_void) as *mut c_void,
+            (&mut pce as *mut *mut c_void) as *mut c_void, (&mut pct_lo as *mut *mut c_void) as *mut c_void,
+            (&mut pct_hi as *mut *mut c_void) as *mut c_void,
+            (&mut pew as *mut *mut c_void) as *mut c_void, (&mut ph as *mut *mut c_void) as *mut c_void,
+            (&mut pslots as *mut *mut c_void) as *mut c_void,
+            (&mut n_hidden as *mut c_int) as *mut c_void, (&mut n_inter as *mut c_int) as *mut c_void,
+        ];
+        if layer.moe.dn_fmt == super::engine::MoeFmt::G4 {
+            ws.fk.moe_dn_g4_dedup_m16.launch(((HIDDEN / 32) as u32, 128, 1), (256, 1, 1), 0, &engine.stream, &mut a_dn);
+        } else {
+            ws.fk.moe_dn_g3_dedup_m16.launch(((HIDDEN / 64) as u32, 128, 1), (256, 1, 1), 0, &engine.stream, &mut a_dn);
+        }
+        let mut a_r8: [*mut c_void; 3] = [
+            (&mut pslots as *mut *mut c_void) as *mut c_void,
+            (&mut py as *mut *mut c_void) as *mut c_void,
+            (&mut n_hidden as *mut c_int) as *mut c_void,
+        ];
+        ws.fk.moe_reduce8_m8.launch(((HIDDEN / 256) as u32, 16, 1), (256, 1, 1), 0, &engine.stream, &mut a_r8);
+
+        if let (
+            MatWeight::Nvfp4 { packed: mut sgp, scales: mut sgs, ts: mut sgts },
+            MatWeight::Nvfp4 { packed: mut sup, scales: mut sus, ts: mut suts },
+            MatWeight::Nvfp4 { packed: mut sdp, scales: mut sds, ts: mut sdts },
+        ) = (layer.moe.shared_gate, layer.moe.shared_up, layer.moe.shared_down) {
+            for q in 0..4usize {
+                let mut pxh_f16 = (ws.fk.block_in_f16.as_ptr() as *mut u16).add(q * 4 * HIDDEN) as *mut c_void;
+                let mut pxh_f32 = (ws.block_in.as_ptr() as *mut f32).add(q * 4 * HIDDEN) as *mut c_void;
+                let mut psgw = layer.moe.shared_gate_w;
+                let mut psg_f16 = ws.shared_g.as_ptr();
+                let mut psig = (psg_f16 as *mut u8).add(4 * MOE_INTER * 2) as *mut c_void;
+                let mut pyh = (ws.block_out.as_ptr() as *mut f32).add(q * 4 * HIDDEN) as *mut c_void;
+                let mut a_sgu: [*mut c_void; 13] = [
+                    (&mut sgp as *mut *mut c_void) as *mut c_void, (&mut sgs as *mut *mut c_void) as *mut c_void,
+                    (&mut sgts as *mut f32) as *mut c_void, (&mut sup as *mut *mut c_void) as *mut c_void,
+                    (&mut sus as *mut *mut c_void) as *mut c_void, (&mut suts as *mut f32) as *mut c_void,
+                    (&mut pxh_f16 as *mut *mut c_void) as *mut c_void, (&mut pxh_f32 as *mut *mut c_void) as *mut c_void,
+                    (&mut psgw as *mut *mut c_void) as *mut c_void, (&mut psg_f16 as *mut *mut c_void) as *mut c_void,
+                    (&mut psig as *mut *mut c_void) as *mut c_void,
+                    (&mut n_inter as *mut c_int) as *mut c_void, (&mut n_hidden as *mut c_int) as *mut c_void,
+                ];
+                ws.fk.shared_gu_silu_f16_m4.launch(((MOE_INTER / 4) as u32, 1, 1), (128, 1, 1), 0, &engine.stream, &mut a_sgu);
+                let mut a_sdn: [*mut c_void; 8] = [
+                    (&mut sdp as *mut *mut c_void) as *mut c_void, (&mut sds as *mut *mut c_void) as *mut c_void,
+                    (&mut sdts as *mut f32) as *mut c_void, (&mut psg_f16 as *mut *mut c_void) as *mut c_void,
+                    (&mut psig as *mut *mut c_void) as *mut c_void, (&mut pyh as *mut *mut c_void) as *mut c_void,
+                    (&mut n_hidden as *mut c_int) as *mut c_void, (&mut n_inter as *mut c_int) as *mut c_void,
+                ];
+                ws.fk.shared_dn_add_f16_m4.launch(((HIDDEN / 16) as u32, 1, 1), (256, 1, 1), 0, &engine.stream, &mut a_sdn);
+            }
+        }
+    }
+
+    let mut php = ws.h_stream.as_ptr();
+    let mut pbo = ws.block_out.as_ptr();
+    let mut ppi = ws.inj.as_ptr();
+    let mut pnw = engine.final_hc_norm;
+    let mut pxn = ws.xn.as_ptr();
+    let mut m_one: c_int = 1;
+    let mut a_fhc: [*mut c_void; 7] = [
+        (&mut php as *mut *mut c_void) as *mut c_void, (&mut pbo as *mut *mut c_void) as *mut c_void,
+        (&mut ppi as *mut *mut c_void) as *mut c_void, (&mut pnw as *mut *mut c_void) as *mut c_void,
+        (&mut php as *mut *mut c_void) as *mut c_void, (&mut pxn as *mut *mut c_void) as *mut c_void,
+        (&mut m_one as *mut c_int) as *mut c_void,
+    ];
+    engine.k.hc_combine_norm.launch((64, 1, 1), (128, 1, 1), 0, &engine.stream, &mut a_fhc);
+    launch_mat_gemv_m16(&ws.fk, &engine.stream, engine.final_hc_down, pxn, ws.hc_lowrank.as_ptr(), HC_RANK, HC_DIM);
+    let mut plr = ws.hc_lowrank.as_ptr();
+    let mut a_ls: [*mut c_void; 1] = [(&mut plr as *mut *mut c_void) as *mut c_void];
+    ws.fk.hc_lowrank_silu_m.launch((16, 1, 1), (256, 1, 1), 0, &engine.stream, &mut a_ls);
+    launch_mat_gemv_m16(&ws.fk, &engine.stream, engine.final_hc_up, ws.hc_lowrank.as_ptr(), ws.hc_gate.as_ptr(), HC_DIM, HC_RANK);
+    let mut pg = ws.hc_gate.as_ptr();
+    let mut py = ws.block_in.as_ptr();
+    let mut a_um: [*mut c_void; 3] = [
+        (&mut pg as *mut *mut c_void) as *mut c_void,
+        (&mut pxn as *mut *mut c_void) as *mut c_void,
+        (&mut py as *mut *mut c_void) as *mut c_void,
+    ];
+    ws.fk.hc_up_mix_m.launch((8, 16, 1), (256, 1, 1), 0, &engine.stream, &mut a_um);
+
+    if let MatWeight::G4 { mut w, mut scales } = engine.lm_head {
+        let mut px = ws.block_in.as_ptr();
+        let mut ph = ws.fk.h256_f16.as_ptr();
+        let mut nblk: c_int = (16 * (HIDDEN / 256)) as c_int;
+        let mut ah: [*mut c_void; 3] = [
+            (&mut px as *mut *mut c_void) as *mut c_void,
+            (&mut ph as *mut *mut c_void) as *mut c_void,
+            (&mut nblk as *mut c_int) as *mut c_void,
+        ];
+        ws.fk.fwht256_f32_to_f16.launch((nblk as u32, 1, 1), (32, 1, 1), 0, &engine.stream, &mut ah);
+        let mut pv = ws.logits_m4.as_ptr();
+        let mut pi = (ws.logits_m4.as_ptr() as *mut f32).add(16 * 160) as *mut c_void;
+        let mut nv = VOCAB_SIZE as c_int;
+        let mut a_lm: [*mut c_void; 6] = [
+            (&mut w as *mut *mut c_void) as *mut c_void,
+            (&mut scales as *mut *mut c_void) as *mut c_void,
+            (&mut ph as *mut *mut c_void) as *mut c_void,
+            (&mut pv as *mut *mut c_void) as *mut c_void,
+            (&mut pi as *mut *mut c_void) as *mut c_void,
+            (&mut nv as *mut c_int) as *mut c_void,
+        ];
+        ws.fk.g4_lm_head_argmax_m16.launch((160, 1, 1), (256, 1, 1), 0, &engine.stream, &mut a_lm);
+        let mut pout = ws.out_toks_m4.as_ptr();
+        let mut a_r: [*mut c_void; 3] = [
+            (&mut pv as *mut *mut c_void) as *mut c_void,
+            (&mut pi as *mut *mut c_void) as *mut c_void,
+            (&mut pout as *mut *mut c_void) as *mut c_void,
+        ];
+        ws.fk.argmax_part160_m4.launch((16, 1, 1), (256, 1, 1), 0, &engine.stream, &mut a_r);
+    } else {
+        launch_mat_gemv_m16(&ws.fk, &engine.stream, engine.lm_head, ws.block_in.as_ptr(), ws.logits_m4.as_ptr(), VOCAB_SIZE, HIDDEN);
+        let mut plog = ws.logits_m4.as_ptr();
+        let mut nv = VOCAB_SIZE as c_int;
+        let mut pout = ws.out_toks_m4.as_ptr();
+        let mut a_am: [*mut c_void; 3] = [
+            (&mut plog as *mut *mut c_void) as *mut c_void,
+            (&mut nv as *mut c_int) as *mut c_void,
+            (&mut pout as *mut *mut c_void) as *mut c_void,
+        ];
+        ws.fk.argmax_m.launch((16, 1, 1), (256, 1, 1), 0, &engine.stream, &mut a_am);
+    }
+}
+
+pub unsafe fn commit_m16(engine: &mut Qwen4HipEngine, ws: &mut FastWorkspace, n_acc: usize) {
+    assert!(n_acc >= 1 && n_acc <= 16);
+    if n_acc < 16 {
         let gidx = n_acc - 1;
         if ws.commit_graphs[gidx].is_none() {
             let mut m_acc = n_acc as c_int;
@@ -2473,7 +3187,7 @@ pub unsafe fn prefill_tokens_range_all(
         for (lidx, layer) in engine.layers.iter().enumerate() {
             if lidx == 1 {
                 if let Some(ple) = engine.ple.as_ref() {
-                    ple.apply_layer1(&engine.k, Some(&ws.fk), &engine.stream, ws.h_stream.as_ptr(), ws.block_out.as_ptr(), ws.inj.as_ptr(), c);
+                    ple.apply_layer1_prefill(&engine.k, ws, &engine.stream, ws.h_stream.as_ptr(), ws.block_out.as_ptr(), ws.inj.as_ptr(), c);
                     has_prev = 0;
                 }
             }
@@ -2563,8 +3277,8 @@ pub unsafe fn prefill_tokens_range_all(
                     ws.fk.qsa_qk_norm_rope_kv_m.launch((18, c as u32, 1), (32, 1, 1), 0, &engine.stream, &mut a_rk);
 
                     let total_kv = start_pos + c;
-                    if c >= 64 && total_kv <= PREFILL_MAX_WMMA_KV {
-                        // hipBLASLt WMMA Causal FlashAttention across full 0..total_kv prefix (up to 16K!)
+                    if c >= 32 && ws.blaslt.is_some() && total_kv <= QSA_TILE_KV {
+                        // Single-tile hipBLASLt WMMA Causal FlashAttention (total_kv <= 4096)
                         let mut tkv_i = total_kv as c_int;
                         let mut pqb = ws.qsa_q_bf16.as_ptr();
                         let mut a_pq: [*mut c_void; 3] = [
@@ -2588,9 +3302,7 @@ pub unsafe fn prefill_tokens_range_all(
                             let k_ptr = (ws.qsa_k_bf16.as_ptr() as *const u16).add(kv * total_kv * 256) as *const c_void;
                             let v_ptr = (ws.qsa_v_bf16.as_ptr() as *const u16).add(kv * total_kv * 256) as *const c_void;
                             let o_ptr = (ws.qsa_o_bf16.as_ptr() as *mut u16).add(kv * 8 * c * 256) as *mut c_void;
-                            // S[8*c, total_kv] = Q[8*c, 256] @ K[total_kv, 256]^T
                             ws.blaslt.as_mut().unwrap().gemm_bf16_nt(q_ptr, k_ptr, ws.qsa_s_bf16.as_ptr(), 8 * c, total_kv, 256, engine.stream.raw()).unwrap();
-                            // Causal mask (valid = start_pos + m + 1) + softmax
                             let mut psb = ws.qsa_s_bf16.as_ptr();
                             let mut a_sm: [*mut c_void; 4] = [
                                 (&mut psb as *mut *mut c_void) as *mut c_void,
@@ -2599,8 +3311,102 @@ pub unsafe fn prefill_tokens_range_all(
                                 (&mut sp_i as *mut c_int) as *mut c_void,
                             ];
                             ws.fk.qsa_causal_softmax.launch(((8 * c) as u32, 1, 1), (256, 1, 1), 0, &engine.stream, &mut a_sm);
-                            // O[8*c, 256] = P[8*c, total_kv] @ V[total_kv, 256]
                             ws.blaslt.as_mut().unwrap().gemm_bf16_nn(ws.qsa_s_bf16.as_ptr(), v_ptr, o_ptr, 8 * c, 256, total_kv, engine.stream.raw()).unwrap();
+                        }
+                        let mut pob = ws.qsa_o_bf16.as_ptr();
+                        let mut pao = ws.qsa_attn.as_ptr();
+                        let mut a_ug: [*mut c_void; 4] = [
+                            (&mut pob as *mut *mut c_void) as *mut c_void, (&mut pqr as *mut *mut c_void) as *mut c_void,
+                            (&mut pao as *mut *mut c_void) as *mut c_void, (&mut c_i as *mut c_int) as *mut c_void,
+                        ];
+                        ws.fk.qsa_unpack_gate.launch((((c * 16 * 256 + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, &engine.stream, &mut a_ug);
+                    } else if c >= 32 && ws.blaslt.is_some() {
+                        // KV-Tiled Online-Softmax hipBLASLt WMMA Causal FlashAttention (4K .. 128K+ with zero O(N^2) buffer!)
+                        let mut pqb = ws.qsa_q_bf16.as_ptr();
+                        let mut a_pq: [*mut c_void; 3] = [
+                            (&mut pqp as *mut *mut c_void) as *mut c_void,
+                            (&mut pqb as *mut *mut c_void) as *mut c_void,
+                            (&mut c_i as *mut c_int) as *mut c_void,
+                        ];
+                        ws.fk.qsa_pack_q.launch((((c * 16 * 256 + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, &engine.stream, &mut a_pq);
+
+                        let n_rows = 8 * c;
+                        let mut nr_i = n_rows as c_int;
+                        for kv in 0..2usize {
+                            let q_ptr = (ws.qsa_q_bf16.as_ptr() as *const u16).add(kv * n_rows * 256) as *const c_void;
+                            let o_ptr = (ws.qsa_o_bf16.as_ptr() as *mut u16).add(kv * n_rows * 256) as *mut c_void;
+                            let mut kv_start = 0usize;
+                            while kv_start < total_kv {
+                                let tile_len = (total_kv - kv_start).min(QSA_TILE_KV);
+                                let mut kvs_i = kv_start as c_int;
+                                let mut tl_i = tile_len as c_int;
+                                let mut is_first_i: c_int = if kv_start == 0 { 1 } else { 0 };
+
+                                if kv == 0 || total_kv > QSA_TILE_KV {
+                                    let mut pkb = ws.qsa_k_bf16.as_ptr();
+                                    let mut pvb = ws.qsa_v_bf16.as_ptr();
+                                    let mut a_sl: [*mut c_void; 6] = [
+                                        (&mut pkc as *mut *mut c_void) as *mut c_void,
+                                        (&mut pvc as *mut *mut c_void) as *mut c_void,
+                                        (&mut pkb as *mut *mut c_void) as *mut c_void,
+                                        (&mut pvb as *mut *mut c_void) as *mut c_void,
+                                        (&mut kvs_i as *mut c_int) as *mut c_void,
+                                        (&mut tl_i as *mut c_int) as *mut c_void,
+                                    ];
+                                    ws.fk.qsa_pack_kv_slice.launch(
+                                        (((tile_len * 2 * 256 + 255) / 256) as u32, 1, 1),
+                                        (256, 1, 1),
+                                        0,
+                                        &engine.stream,
+                                        &mut a_sl,
+                                    );
+                                }
+                                let k_ptr = (ws.qsa_k_bf16.as_ptr() as *const u16).add(kv * tile_len * 256) as *const c_void;
+                                let v_ptr = (ws.qsa_v_bf16.as_ptr() as *const u16).add(kv * tile_len * 256) as *const c_void;
+
+                                ws.blaslt.as_mut().unwrap().gemm_bf16_nt(q_ptr, k_ptr, ws.qsa_s_bf16.as_ptr(), n_rows, tile_len, 256, engine.stream.raw()).unwrap();
+
+                                let mut psb = ws.qsa_s_bf16.as_ptr();
+                                let mut pmr = ws.qsa_m_run.as_ptr();
+                                let mut plr = ws.qsa_l_run.as_ptr();
+                                let mut pal = ws.qsa_alpha.as_ptr();
+                                let mut a_os: [*mut c_void; 9] = [
+                                    (&mut psb as *mut *mut c_void) as *mut c_void,
+                                    (&mut pmr as *mut *mut c_void) as *mut c_void,
+                                    (&mut plr as *mut *mut c_void) as *mut c_void,
+                                    (&mut pal as *mut *mut c_void) as *mut c_void,
+                                    (&mut c_i as *mut c_int) as *mut c_void,
+                                    (&mut tl_i as *mut c_int) as *mut c_void,
+                                    (&mut sp_i as *mut c_int) as *mut c_void,
+                                    (&mut kvs_i as *mut c_int) as *mut c_void,
+                                    (&mut is_first_i as *mut c_int) as *mut c_void,
+                                ];
+                                ws.fk.qsa_online_softmax_tile.launch((n_rows as u32, 1, 1), (256, 1, 1), 0, &engine.stream, &mut a_os);
+
+                                ws.blaslt.as_mut().unwrap().gemm_bf16_nn(ws.qsa_s_bf16.as_ptr(), v_ptr, ws.qsa_o_tile_bf16.as_ptr(), n_rows, 256, tile_len, engine.stream.raw()).unwrap();
+
+                                let mut poa = ws.qsa_o_acc.as_ptr();
+                                let mut pot = ws.qsa_o_tile_bf16.as_ptr();
+                                let mut a_ac: [*mut c_void; 4] = [
+                                    (&mut poa as *mut *mut c_void) as *mut c_void,
+                                    (&mut pot as *mut *mut c_void) as *mut c_void,
+                                    (&mut pal as *mut *mut c_void) as *mut c_void,
+                                    (&mut nr_i as *mut c_int) as *mut c_void,
+                                ];
+                                ws.fk.qsa_online_acc_o.launch((((n_rows * 256 + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, &engine.stream, &mut a_ac);
+
+                                kv_start += tile_len;
+                            }
+                            let mut poa = ws.qsa_o_acc.as_ptr();
+                            let mut plr = ws.qsa_l_run.as_ptr();
+                            let mut pob_kv = o_ptr;
+                            let mut a_fn: [*mut c_void; 4] = [
+                                (&mut poa as *mut *mut c_void) as *mut c_void,
+                                (&mut plr as *mut *mut c_void) as *mut c_void,
+                                (&mut pob_kv as *mut *mut c_void) as *mut c_void,
+                                (&mut nr_i as *mut c_int) as *mut c_void,
+                            ];
+                            ws.fk.qsa_online_finalize.launch((((n_rows * 256 + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, &engine.stream, &mut a_fn);
                         }
                         let mut pob = ws.qsa_o_bf16.as_ptr();
                         let mut pao = ws.qsa_attn.as_ptr();
@@ -2750,156 +3556,147 @@ pub unsafe fn prefill_tokens_range_all(
                     s0 += rem;
                 }
             } else {
-                let cap: usize = if c >= 1536 { 128 } else if c >= 768 { 80 } else if c >= 256 { 32 } else { 16 };
-                let total_rows = NUM_EXPERTS * cap;
-                let mut cap_i = cap as c_int;
+                // On-the-Fly Grouped BF16 WMMA MoE Prefill (G3 / G4 / NVFP4):
+                // - Zero 57 GiB global BF16 dequant traffic (reads 14.2 GiB packed G3/G4 weights ONCE directly into registers!)
+                // - Zero padding waste & zero cap truncation (exact compact CSR offsets[257] + grp_tok_idx[c*8])!
                 let mut peid_r = ws.expert_ids.as_ptr();
-                let mut pbidx_r = ws.bmm_tok_idx.as_ptr();
-                let mut pt2g_r = ws.tok_to_grp.as_ptr();
+                let mut poffs = ws.grp_offsets.as_ptr();
+                let mut pgtok = ws.grp_tok_idx.as_ptr();
+                let mut pt2g = ws.tok_to_grp.as_ptr();
                 let mut a_rt: [*mut c_void; 5] = [
                     (&mut peid_r as *mut *mut c_void) as *mut c_void,
-                    (&mut pbidx_r as *mut *mut c_void) as *mut c_void,
-                    (&mut pt2g_r as *mut *mut c_void) as *mut c_void,
+                    (&mut poffs as *mut *mut c_void) as *mut c_void,
+                    (&mut pgtok as *mut *mut c_void) as *mut c_void,
+                    (&mut pt2g as *mut *mut c_void) as *mut c_void,
                     (&mut c_i as *mut c_int) as *mut c_void,
-                    (&mut cap_i as *mut c_int) as *mut c_void,
                 ];
-                ws.fk.build_bmm_routing.launch((1, 1, 1), (256, 1, 1), 0, &engine.stream, &mut a_rt);
+                ws.fk.build_grouped_routing.launch((1, 1, 1), (256, 1, 1), 0, &engine.stream, &mut a_rt);
 
-                // 1. Gather x[c, H] -> bmm_a_bf16[256, cap, H]
-                let mut px = ws.block_in.as_ptr();
-                let mut pbidx = ws.bmm_tok_idx.as_ptr();
-                let mut pba = ws.bmm_a_bf16.as_ptr();
-                let mut tr_i = total_rows as c_int;
-                let mut a_gb: [*mut c_void; 5] = [
-                    (&mut px as *mut *mut c_void) as *mut c_void, (&mut pbidx as *mut *mut c_void) as *mut c_void,
-                    (&mut pba as *mut *mut c_void) as *mut c_void, (&mut tr_i as *mut c_int) as *mut c_void,
-                    (&mut n_hidden as *mut c_int) as *mut c_void,
-                ];
-                ws.fk.gather_bmm.launch((((total_rows * HIDDEN + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, &engine.stream, &mut a_gb);
+                match layer.moe.gu_fmt {
+                    super::engine::MoeFmt::G3 | super::engine::MoeFmt::G4 => {
+                        let mut px = ws.block_in.as_ptr();
+                        let mut px_h = ws.a_bf16.as_ptr();
+                        let mut nb_x = (c * (HIDDEN / 256)) as c_int;
+                        let mut ah_x: [*mut c_void; 3] = [
+                            (&mut px as *mut *mut c_void) as *mut c_void,
+                            (&mut px_h as *mut *mut c_void) as *mut c_void,
+                            (&mut nb_x as *mut c_int) as *mut c_void,
+                        ];
+                        ws.fk.fwht256_f32_to_bf16.launch((nb_x as u32, 1, 1), (32, 1, 1), 0, &engine.stream, &mut ah_x);
 
-                // 2-5. L3(MALL)-Resident Tiled Strided-Batched hipBLASLt MoE (TILE_E=8 => 16 MB fits 100% in 32 MB L3!)
-                const TILE_E: usize = 8;
-                let g_p_es = MOE_INTER * (HIDDEN / 2);
-                let g_s_es = MOE_INTER * (HIDDEN / 16);
-                let d_p_es = HIDDEN * (MOE_INTER / 2);
-                let d_s_es = HIDDEN * (MOE_INTER / 16);
-                let mut te_i = TILE_E as c_int;
-                let mut pw = ws.w_bf16.as_ptr();
-                let dq_blocks_gu = ((TILE_E * MOE_INTER * HIDDEN + 2047) / 2048) as u32;
-                let dq_blocks_dn = ((TILE_E * HIDDEN * MOE_INTER + 2047) / 2048) as u32;
-
-                for e0 in (0..NUM_EXPERTS).step_by(TILE_E) {
-                    let a_off = e0 * cap * HIDDEN;
-                    let g_off = e0 * cap * MOE_INTER;
-                    let a_ptr = (ws.bmm_a_bf16.as_ptr() as *const u16).add(a_off) as *const c_void;
-                    let g_ptr = (ws.bmm_g_bf16.as_ptr() as *mut u16).add(g_off) as *mut c_void;
-                    let u_ptr = (ws.bmm_u_bf16.as_ptr() as *mut u16).add(g_off) as *mut c_void;
-                    let o_ptr = (ws.bmm_o_bf16.as_ptr() as *mut u16).add(a_off) as *mut c_void;
-
-                    match layer.moe.gu_fmt {
-                        super::engine::MoeFmt::G3 | super::engine::MoeFmt::G4 => {
-                            let mut pa = a_ptr as *mut c_void;
-                            let mut nba = (TILE_E * cap * (HIDDEN / 256)) as c_int;
-                            let mut aha: [*mut c_void; 2] = [(&mut pa as *mut *mut c_void) as *mut c_void, (&mut nba as *mut c_int) as *mut c_void];
-                            ws.fk.fwht256_bf16_inplace.launch((nba as u32, 1, 1), (32, 1, 1), 0, &engine.stream, &mut aha);
-                            if layer.moe.gu_fmt == super::engine::MoeFmt::G4 {
-                                let g4_gu_w_es = MOE_INTER * (HIDDEN / 2);
-                                let g4_gu_s_es = MOE_INTER * (HIDDEN / 64) * 2;
-                                let mut n_all = (TILE_E * MOE_INTER) as c_int;
-                                let blks = ((TILE_E * MOE_INTER * HIDDEN) / 2 + 255) / 256;
-                                let mut pgp = (layer.moe.g_p as *const u8).add(e0 * g4_gu_w_es) as *mut c_void;
-                                let mut pgs = (layer.moe.g_s as *const u8).add(e0 * g4_gu_s_es) as *mut c_void;
-                                let mut adqg: [*mut c_void; 5] = [(&mut pgp as *mut *mut c_void) as *mut c_void, (&mut pgs as *mut *mut c_void) as *mut c_void, (&mut pw as *mut *mut c_void) as *mut c_void, (&mut n_all as *mut c_int) as *mut c_void, (&mut n_hidden as *mut c_int) as *mut c_void];
-                                ws.fk.dequant_g4_to_bf16.launch((blks as u32, 1, 1), (256, 1, 1), 0, &engine.stream, &mut adqg);
-                                ws.blaslt.as_mut().unwrap().gemm_bf16_nt_batched(a_ptr, ws.w_bf16.as_ptr(), g_ptr, TILE_E, cap, MOE_INTER, HIDDEN, engine.stream.raw()).unwrap();
-                                let mut pup = (layer.moe.u_p as *const u8).add(e0 * g4_gu_w_es) as *mut c_void;
-                                let mut pus = (layer.moe.u_s as *const u8).add(e0 * g4_gu_s_es) as *mut c_void;
-                                let mut adqu: [*mut c_void; 5] = [(&mut pup as *mut *mut c_void) as *mut c_void, (&mut pus as *mut *mut c_void) as *mut c_void, (&mut pw as *mut *mut c_void) as *mut c_void, (&mut n_all as *mut c_int) as *mut c_void, (&mut n_hidden as *mut c_int) as *mut c_void];
-                                ws.fk.dequant_g4_to_bf16.launch((blks as u32, 1, 1), (256, 1, 1), 0, &engine.stream, &mut adqu);
-                                ws.blaslt.as_mut().unwrap().gemm_bf16_nt_batched(a_ptr, ws.w_bf16.as_ptr(), u_ptr, TILE_E, cap, MOE_INTER, HIDDEN, engine.stream.raw()).unwrap();
-                            } else {
-                                let g3_gu_w_es = MOE_INTER * (HIDDEN / 128) * 48;
-                                let g3_gu_s_es = MOE_INTER * (HIDDEN / 128) * 2;
-                                let grps_gu = (TILE_E * MOE_INTER * (HIDDEN / 128)) as u32;
-                                let mut pgp = (layer.moe.g_p as *const u8).add(e0 * g3_gu_w_es) as *mut c_void;
-                                let mut pgs = (layer.moe.g_s as *const u8).add(e0 * g3_gu_s_es) as *mut c_void;
-                                let mut adqg: [*mut c_void; 6] = [(&mut pgp as *mut *mut c_void) as *mut c_void, (&mut pgs as *mut *mut c_void) as *mut c_void, (&mut pw as *mut *mut c_void) as *mut c_void, (&mut te_i as *mut c_int) as *mut c_void, (&mut n_inter as *mut c_int) as *mut c_void, (&mut n_hidden as *mut c_int) as *mut c_void];
-                                ws.fk.g3_dequant_experts_bf16.launch((grps_gu, 1, 1), (128, 1, 1), 0, &engine.stream, &mut adqg);
-                                ws.blaslt.as_mut().unwrap().gemm_bf16_nt_batched(a_ptr, ws.w_bf16.as_ptr(), g_ptr, TILE_E, cap, MOE_INTER, HIDDEN, engine.stream.raw()).unwrap();
-                                let mut pup = (layer.moe.u_p as *const u8).add(e0 * g3_gu_w_es) as *mut c_void;
-                                let mut pus = (layer.moe.u_s as *const u8).add(e0 * g3_gu_s_es) as *mut c_void;
-                                let mut adqu: [*mut c_void; 6] = [(&mut pup as *mut *mut c_void) as *mut c_void, (&mut pus as *mut *mut c_void) as *mut c_void, (&mut pw as *mut *mut c_void) as *mut c_void, (&mut te_i as *mut c_int) as *mut c_void, (&mut n_inter as *mut c_int) as *mut c_void, (&mut n_hidden as *mut c_int) as *mut c_void];
-                                ws.fk.g3_dequant_experts_bf16.launch((grps_gu, 1, 1), (128, 1, 1), 0, &engine.stream, &mut adqu);
-                                ws.blaslt.as_mut().unwrap().gemm_bf16_nt_batched(a_ptr, ws.w_bf16.as_ptr(), u_ptr, TILE_E, cap, MOE_INTER, HIDDEN, engine.stream.raw()).unwrap();
-                            }
-                        }
-                        super::engine::MoeFmt::Nvfp4 => {
-                            let mut pgp = (layer.moe.g_p as *const u8).add(e0 * g_p_es) as *mut c_void;
-                            let mut pgs = (layer.moe.g_s as *const u8).add(e0 * g_s_es) as *mut c_void;
-                            let mut pgts = (layer.moe.g_ts as *const f32).add(e0) as *mut c_void;
-                            let mut a_dqg: [*mut c_void; 7] = [(&mut pgp as *mut *mut c_void) as *mut c_void, (&mut pgs as *mut *mut c_void) as *mut c_void, (&mut pgts as *mut *mut c_void) as *mut c_void, (&mut pw as *mut *mut c_void) as *mut c_void, (&mut te_i as *mut c_int) as *mut c_void, (&mut n_inter as *mut c_int) as *mut c_void, (&mut n_hidden as *mut c_int) as *mut c_void];
-                            ws.fk.nvfp4_dequant_experts.launch((dq_blocks_gu, 1, 1), (128, 1, 1), 0, &engine.stream, &mut a_dqg);
-                            ws.blaslt.as_mut().unwrap().gemm_bf16_nt_batched(a_ptr, ws.w_bf16.as_ptr(), g_ptr, TILE_E, cap, MOE_INTER, HIDDEN, engine.stream.raw()).unwrap();
-                            let mut pup = (layer.moe.u_p as *const u8).add(e0 * g_p_es) as *mut c_void;
-                            let mut pus = (layer.moe.u_s as *const u8).add(e0 * g_s_es) as *mut c_void;
-                            let mut puts = (layer.moe.u_ts as *const f32).add(e0) as *mut c_void;
-                            let mut a_dqu: [*mut c_void; 7] = [(&mut pup as *mut *mut c_void) as *mut c_void, (&mut pus as *mut *mut c_void) as *mut c_void, (&mut puts as *mut *mut c_void) as *mut c_void, (&mut pw as *mut *mut c_void) as *mut c_void, (&mut te_i as *mut c_int) as *mut c_void, (&mut n_inter as *mut c_int) as *mut c_void, (&mut n_hidden as *mut c_int) as *mut c_void];
-                            ws.fk.nvfp4_dequant_experts.launch((dq_blocks_gu, 1, 1), (128, 1, 1), 0, &engine.stream, &mut a_dqu);
-                            ws.blaslt.as_mut().unwrap().gemm_bf16_nt_batched(a_ptr, ws.w_bf16.as_ptr(), u_ptr, TILE_E, cap, MOE_INTER, HIDDEN, engine.stream.raw()).unwrap();
+                        let mut pgp = layer.moe.g_p;
+                        let mut pgs = layer.moe.g_s;
+                        let mut pup = layer.moe.u_p;
+                        let mut pus = layer.moe.u_s;
+                        let mut pinter = ws.moe_inter.as_ptr();
+                        let mut a_gu: [*mut c_void; 10] = [
+                            (&mut pgp as *mut *mut c_void) as *mut c_void,
+                            (&mut pgs as *mut *mut c_void) as *mut c_void,
+                            (&mut pup as *mut *mut c_void) as *mut c_void,
+                            (&mut pus as *mut *mut c_void) as *mut c_void,
+                            (&mut poffs as *mut *mut c_void) as *mut c_void,
+                            (&mut pgtok as *mut *mut c_void) as *mut c_void,
+                            (&mut px_h as *mut *mut c_void) as *mut c_void,
+                            (&mut pinter as *mut *mut c_void) as *mut c_void,
+                            (&mut n_inter as *mut c_int) as *mut c_void,
+                            (&mut n_hidden as *mut c_int) as *mut c_void,
+                        ];
+                        if layer.moe.gu_fmt == super::engine::MoeFmt::G4 {
+                            ws.fk.g4_moe_wmma_gu_silu.launch(((MOE_INTER / 64) as u32, 256, 4), (128, 1, 1), 0, &engine.stream, &mut a_gu);
+                        } else {
+                            ws.fk.g3_moe_wmma_gu_silu.launch(((MOE_INTER / 64) as u32, 256, 4), (128, 1, 1), 0, &engine.stream, &mut a_gu);
                         }
                     }
-                    let mut pbg = g_ptr; let mut pbu = u_ptr;
-                    let n_tile = TILE_E * cap * MOE_INTER;
-                    let mut n_sm_b = n_tile as c_int;
-                    let mut a_smb: [*mut c_void; 4] = [(&mut pbg as *mut *mut c_void) as *mut c_void, (&mut pbu as *mut *mut c_void) as *mut c_void, (&mut pbg as *mut *mut c_void) as *mut c_void, (&mut n_sm_b as *mut c_int) as *mut c_void];
-                    ws.fk.silu_mul_bf16.launch((((n_tile + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, &engine.stream, &mut a_smb);
-                    match layer.moe.dn_fmt {
-                        super::engine::MoeFmt::G3 | super::engine::MoeFmt::G4 => {
-                            let mut nbg = (TILE_E * cap * (MOE_INTER / 256)) as c_int;
-                            let mut ahg: [*mut c_void; 2] = [(&mut pbg as *mut *mut c_void) as *mut c_void, (&mut nbg as *mut c_int) as *mut c_void];
-                            ws.fk.fwht256_bf16_inplace.launch((nbg as u32, 1, 1), (32, 1, 1), 0, &engine.stream, &mut ahg);
-                            if layer.moe.dn_fmt == super::engine::MoeFmt::G4 {
-                                let g4_dn_w_es = HIDDEN * (MOE_INTER / 2);
-                                let g4_dn_s_es = HIDDEN * (MOE_INTER / 64) * 2;
-                                let mut n_all = (TILE_E * HIDDEN) as c_int;
-                                let blks = ((TILE_E * HIDDEN * MOE_INTER) / 2 + 255) / 256;
-                                let mut pdp = (layer.moe.d_p as *const u8).add(e0 * g4_dn_w_es) as *mut c_void;
-                                let mut pds = (layer.moe.d_s as *const u8).add(e0 * g4_dn_s_es) as *mut c_void;
-                                let mut adqd: [*mut c_void; 5] = [(&mut pdp as *mut *mut c_void) as *mut c_void, (&mut pds as *mut *mut c_void) as *mut c_void, (&mut pw as *mut *mut c_void) as *mut c_void, (&mut n_all as *mut c_int) as *mut c_void, (&mut n_inter as *mut c_int) as *mut c_void];
-                                ws.fk.dequant_g4_to_bf16.launch((blks as u32, 1, 1), (256, 1, 1), 0, &engine.stream, &mut adqd);
-                            } else {
-                                let g3_dn_w_es = HIDDEN * (MOE_INTER / 128) * 48;
-                                let g3_dn_s_es = HIDDEN * (MOE_INTER / 128) * 2;
-                                let grps_dn = (TILE_E * HIDDEN * (MOE_INTER / 128)) as u32;
-                                let mut pdp = (layer.moe.d_p as *const u8).add(e0 * g3_dn_w_es) as *mut c_void;
-                                let mut pds = (layer.moe.d_s as *const u8).add(e0 * g3_dn_s_es) as *mut c_void;
-                                let mut adqd: [*mut c_void; 6] = [(&mut pdp as *mut *mut c_void) as *mut c_void, (&mut pds as *mut *mut c_void) as *mut c_void, (&mut pw as *mut *mut c_void) as *mut c_void, (&mut te_i as *mut c_int) as *mut c_void, (&mut n_hidden as *mut c_int) as *mut c_void, (&mut n_inter as *mut c_int) as *mut c_void];
-                                ws.fk.g3_dequant_experts_bf16.launch((grps_dn, 1, 1), (128, 1, 1), 0, &engine.stream, &mut adqd);
-                            }
-                            ws.blaslt.as_mut().unwrap().gemm_bf16_nt_batched(g_ptr, ws.w_bf16.as_ptr(), o_ptr, TILE_E, cap, HIDDEN, MOE_INTER, engine.stream.raw()).unwrap();
-                        }
-                        super::engine::MoeFmt::Nvfp4 => {
-                            let mut pdp = (layer.moe.d_p as *const u8).add(e0 * d_p_es) as *mut c_void;
-                            let mut pds = (layer.moe.d_s as *const u8).add(e0 * d_s_es) as *mut c_void;
-                            let mut pdts = (layer.moe.d_ts as *const f32).add(e0) as *mut c_void;
-                            let mut a_dqd: [*mut c_void; 7] = [(&mut pdp as *mut *mut c_void) as *mut c_void, (&mut pds as *mut *mut c_void) as *mut c_void, (&mut pdts as *mut *mut c_void) as *mut c_void, (&mut pw as *mut *mut c_void) as *mut c_void, (&mut te_i as *mut c_int) as *mut c_void, (&mut n_hidden as *mut c_int) as *mut c_void, (&mut n_inter as *mut c_int) as *mut c_void];
-                            ws.fk.nvfp4_dequant_experts.launch((dq_blocks_dn, 1, 1), (128, 1, 1), 0, &engine.stream, &mut a_dqd);
-                            ws.blaslt.as_mut().unwrap().gemm_bf16_nt_batched(g_ptr, ws.w_bf16.as_ptr(), o_ptr, TILE_E, cap, HIDDEN, MOE_INTER, engine.stream.raw()).unwrap();
-                        }
+                    super::engine::MoeFmt::Nvfp4 => {
+                        let mut pgp = layer.moe.g_p;
+                        let mut pgs = layer.moe.g_s;
+                        let mut pgts = layer.moe.g_ts;
+                        let mut pup = layer.moe.u_p;
+                        let mut pus = layer.moe.u_s;
+                        let mut puts = layer.moe.u_ts;
+                        let mut px = ws.block_in.as_ptr();
+                        let mut pinter = ws.moe_inter.as_ptr();
+                        let mut a_gu: [*mut c_void; 12] = [
+                            (&mut pgp as *mut *mut c_void) as *mut c_void,
+                            (&mut pgs as *mut *mut c_void) as *mut c_void,
+                            (&mut pgts as *mut *mut c_void) as *mut c_void,
+                            (&mut pup as *mut *mut c_void) as *mut c_void,
+                            (&mut pus as *mut *mut c_void) as *mut c_void,
+                            (&mut puts as *mut *mut c_void) as *mut c_void,
+                            (&mut poffs as *mut *mut c_void) as *mut c_void,
+                            (&mut pgtok as *mut *mut c_void) as *mut c_void,
+                            (&mut px as *mut *mut c_void) as *mut c_void,
+                            (&mut pinter as *mut *mut c_void) as *mut c_void,
+                            (&mut n_inter as *mut c_int) as *mut c_void,
+                            (&mut n_hidden as *mut c_int) as *mut c_void,
+                        ];
+                        ws.fk.moe_wmma_gu_silu.launch(((MOE_INTER / 64) as u32, 256, 1), (128, 1, 1), 0, &engine.stream, &mut a_gu);
                     }
                 }
 
-                // 6. Non-atomic Top-8 weighted reduction -> block_out[c, H]!
-                let mut pbo_b = ws.bmm_o_bf16.as_ptr();
-                let mut pt2g = ws.tok_to_grp.as_ptr();
+                let mut pout_grp = ws.moe_out_grp.as_ptr();
+                match layer.moe.dn_fmt {
+                    super::engine::MoeFmt::G3 | super::engine::MoeFmt::G4 => {
+                        let mut pinter = ws.moe_inter.as_ptr();
+                        let mut pinter_h = ws.moe_inter_bf16.as_ptr();
+                        let mut nb_i = (c * TOP_K * (MOE_INTER / 256)) as c_int;
+                        let mut ah_i: [*mut c_void; 3] = [
+                            (&mut pinter as *mut *mut c_void) as *mut c_void,
+                            (&mut pinter_h as *mut *mut c_void) as *mut c_void,
+                            (&mut nb_i as *mut c_int) as *mut c_void,
+                        ];
+                        ws.fk.fwht256_f32_to_bf16.launch((nb_i as u32, 1, 1), (32, 1, 1), 0, &engine.stream, &mut ah_i);
+
+                        let mut pdp = layer.moe.d_p;
+                        let mut pds = layer.moe.d_s;
+                        let mut a_dn: [*mut c_void; 7] = [
+                            (&mut pdp as *mut *mut c_void) as *mut c_void,
+                            (&mut pds as *mut *mut c_void) as *mut c_void,
+                            (&mut poffs as *mut *mut c_void) as *mut c_void,
+                            (&mut pinter_h as *mut *mut c_void) as *mut c_void,
+                            (&mut pout_grp as *mut *mut c_void) as *mut c_void,
+                            (&mut n_hidden as *mut c_int) as *mut c_void,
+                            (&mut n_inter as *mut c_int) as *mut c_void,
+                        ];
+                        if layer.moe.dn_fmt == super::engine::MoeFmt::G4 {
+                            ws.fk.g4_moe_wmma_down.launch(((HIDDEN / 128) as u32, 256, 4), (128, 1, 1), 0, &engine.stream, &mut a_dn);
+                        } else {
+                            ws.fk.g3_moe_wmma_down.launch(((HIDDEN / 128) as u32, 256, 4), (128, 1, 1), 0, &engine.stream, &mut a_dn);
+                        }
+                    }
+                    super::engine::MoeFmt::Nvfp4 => {
+                        let mut pdp = layer.moe.d_p;
+                        let mut pds = layer.moe.d_s;
+                        let mut pdts = layer.moe.d_ts;
+                        let mut pinter = ws.moe_inter.as_ptr();
+                        let mut a_dn: [*mut c_void; 8] = [
+                            (&mut pdp as *mut *mut c_void) as *mut c_void,
+                            (&mut pds as *mut *mut c_void) as *mut c_void,
+                            (&mut pdts as *mut *mut c_void) as *mut c_void,
+                            (&mut poffs as *mut *mut c_void) as *mut c_void,
+                            (&mut pinter as *mut *mut c_void) as *mut c_void,
+                            (&mut pout_grp as *mut *mut c_void) as *mut c_void,
+                            (&mut n_hidden as *mut c_int) as *mut c_void,
+                            (&mut n_inter as *mut c_int) as *mut c_void,
+                        ];
+                        ws.fk.moe_wmma_down.launch(((HIDDEN / 128) as u32, 256, 1), (128, 1, 1), 0, &engine.stream, &mut a_dn);
+                    }
+                }
+
                 let mut ptw = ws.top8_w.as_ptr();
                 let mut pbo = ws.block_out.as_ptr();
                 let mut a_red: [*mut c_void; 5] = [
-                    (&mut pbo_b as *mut *mut c_void) as *mut c_void, (&mut pt2g as *mut *mut c_void) as *mut c_void,
-                    (&mut ptw as *mut *mut c_void) as *mut c_void, (&mut pbo as *mut *mut c_void) as *mut c_void,
+                    (&mut pout_grp as *mut *mut c_void) as *mut c_void,
+                    (&mut pt2g as *mut *mut c_void) as *mut c_void,
+                    (&mut ptw as *mut *mut c_void) as *mut c_void,
+                    (&mut pbo as *mut *mut c_void) as *mut c_void,
                     (&mut n_hidden as *mut c_int) as *mut c_void,
                 ];
-                ws.fk.reduce_top8_bmm.launch((c as u32, (HIDDEN / 256) as u32, 1), (256, 1, 1), 0, &engine.stream, &mut a_red);
+                if matches!(layer.moe.dn_fmt, super::engine::MoeFmt::G3 | super::engine::MoeFmt::G4) {
+                    ws.fk.reduce_top8_bmm.launch((c as u32, (HIDDEN / 256) as u32, 1), (256, 1, 1), 0, &engine.stream, &mut a_red);
+                } else {
+                    ws.fk.moe_reduce_top8.launch((c as u32, (HIDDEN / 256) as u32, 1), (256, 1, 1), 0, &engine.stream, &mut a_red);
+                }
             }
 
             // Shared expert via hipBLASLt WMMA + 1 batched shared_gate_add_m launch!
@@ -3995,21 +4792,33 @@ pub unsafe fn step_slots_batched_m4(
     if std::env::var("BRANE_NOGRAPH").is_ok() {
         enqueue_batched_m4_body(engine, ws, slots, m_pad);
     } else if m_pad == 8 {
-        if ws.batch_m8_graph.is_none() || ws.batch_m8_key != gkey {
+        let pos = if let Some(idx) = ws.batch_m8_graphs.iter().position(|(k, _)| *k == gkey) {
+            idx
+        } else {
             engine.stream.begin_capture();
             enqueue_batched_m4_body(engine, ws, slots, m_pad);
-            ws.batch_m8_graph = Some(engine.stream.end_capture());
-            ws.batch_m8_key = gkey;
-        }
-        ws.batch_m8_graph.as_ref().unwrap().launch(&engine.stream);
+            let g = engine.stream.end_capture();
+            if ws.batch_m8_graphs.len() >= 8 {
+                ws.batch_m8_graphs.remove(0);
+            }
+            ws.batch_m8_graphs.push((gkey, g));
+            ws.batch_m8_graphs.len() - 1
+        };
+        ws.batch_m8_graphs[pos].1.launch(&engine.stream);
     } else {
-        if ws.batch_m16_graph.is_none() || ws.batch_m16_key != gkey {
+        let pos = if let Some(idx) = ws.batch_m16_graphs.iter().position(|(k, _)| *k == gkey) {
+            idx
+        } else {
             engine.stream.begin_capture();
             enqueue_batched_m4_body(engine, ws, slots, m_pad);
-            ws.batch_m16_graph = Some(engine.stream.end_capture());
-            ws.batch_m16_key = gkey;
-        }
-        ws.batch_m16_graph.as_ref().unwrap().launch(&engine.stream);
+            let g = engine.stream.end_capture();
+            if ws.batch_m16_graphs.len() >= 8 {
+                ws.batch_m16_graphs.remove(0);
+            }
+            ws.batch_m16_graphs.push((gkey, g));
+            ws.batch_m16_graphs.len() - 1
+        };
+        ws.batch_m16_graphs[pos].1.launch(&engine.stream);
     }
     engine.stream.sync();
     let ms_graph = t_g0.map(|t| t.elapsed().as_secs_f64() * 1000.0).unwrap_or(0.0);

@@ -1,9 +1,9 @@
 //! Prompt-lookup / suffix n-gram drafter. Longest of n = 6, 5, 4, 3.
 //! Open-addressed rolling hash. Propose is a handful of probes, aimed at < 10 µs.
 
-const NS: [usize; 4] = [6, 5, 4, 3];
+const NS: [usize; 5] = [8, 6, 5, 4, 3];
 const BASE: u64 = 0x9E37_79B1_85EB_CA87;
-const MAX_K: usize = 7;
+const MAX_K: usize = 15;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NgramProposal {

@@ -287,7 +287,7 @@ impl PleLayer1 {
         let norm_conv = load_f32_buf(&map, &mut open, &format!("{base}norm_conv.weight"))?;
         let conv_w = load_f32_buf(&map, &mut open, &format!("{base}conv1d.weight"))?;
 
-        let max_m = 2048usize;
+        let max_m = 4096usize;
         Ok(Self {
             pk: PleKernels::load(module),
             multipliers,
@@ -594,6 +594,73 @@ impl PleLayer1 {
         self.pk.ple_conv_seq.launch((32, 1, 1), (256, 1, 1), 0, s, &mut a_c);
 
         // 5. ple_add_f32: h_stream += gated + conv
+        let mut n_tot = (m * HC_DIM) as c_int;
+        let mut a_a: [*mut c_void; 4] = [
+            (&mut h_stream as *mut *mut c_void) as *mut c_void,
+            (&mut pgd as *mut *mut c_void) as *mut c_void,
+            (&mut pcb as *mut *mut c_void) as *mut c_void,
+            (&mut n_tot as *mut c_int) as *mut c_void,
+        ];
+        self.pk.ple_add.launch((((m * HC_DIM + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, s, &mut a_a);
+    }
+
+    /// Prefill fast path: uses hipBLASLt BF16 WMMA for key_proj + value_proj when m >= 32 (~0.8 ms vs ~50 ms of 512 GEMVs)!
+    pub unsafe fn apply_layer1_prefill(
+        &self,
+        k: &Kernels,
+        ws: &mut super::fast_ops::FastWorkspace,
+        s: &HipStream,
+        mut h_stream: *mut c_void,
+        mut blk_out: *mut c_void,
+        mut prev_inj: *mut c_void,
+        m: usize,
+    ) {
+        if m < 32 || ws.blaslt.is_none() {
+            self.apply_layer1(k, Some(&ws.fk), s, h_stream, blk_out, prev_inj, m);
+            return;
+        }
+        let mut a_cb: [*mut c_void; 3] = [
+            (&mut h_stream as *mut *mut c_void) as *mut c_void,
+            (&mut blk_out as *mut *mut c_void) as *mut c_void,
+            (&mut prev_inj as *mut *mut c_void) as *mut c_void,
+        ];
+        self.pk.hc_combine_only.launch(((4 * m) as u32, 1, 1), (256, 1, 1), 0, s, &mut a_cb);
+
+        super::fast_ops::launch_mat_gemm_blaslt(
+            ws, s, MatWeight::Bf16(self.key_proj.as_ptr()),
+            self.ple_vec.as_ptr(), self.ple_k.as_ptr(), m, HC_DIM, HIDDEN,
+        );
+        super::fast_ops::launch_mat_gemm_blaslt(
+            ws, s, MatWeight::Bf16(self.value_proj.as_ptr()),
+            self.ple_vec.as_ptr(), self.ple_v.as_ptr(), m, HIDDEN, HIDDEN,
+        );
+
+        let mut pk_p = self.ple_k.as_ptr();
+        let mut pv_p = self.ple_v.as_ptr();
+        let mut pnk = self.norm_key.as_ptr();
+        let mut pnq = self.norm_query.as_ptr();
+        let mut pnc = self.norm_conv.as_ptr();
+        let mut pgd = self.ple_gated.as_ptr();
+        let mut pnm = self.ple_normed.as_ptr();
+        let mut a_g: [*mut c_void; 8] = [
+            (&mut pk_p as *mut *mut c_void) as *mut c_void, (&mut pv_p as *mut *mut c_void) as *mut c_void,
+            (&mut h_stream as *mut *mut c_void) as *mut c_void, (&mut pnk as *mut *mut c_void) as *mut c_void,
+            (&mut pnq as *mut *mut c_void) as *mut c_void, (&mut pnc as *mut *mut c_void) as *mut c_void,
+            (&mut pgd as *mut *mut c_void) as *mut c_void, (&mut pnm as *mut *mut c_void) as *mut c_void,
+        ];
+        self.pk.ple_gate.launch((4, m as u32, 1), (256, 1, 1), 0, s, &mut a_g);
+
+        let mut pcw = self.conv_w.as_ptr();
+        let mut pst = self.conv_state.as_ptr();
+        let mut pcb = self.ple_cb.as_ptr();
+        let mut m_i = m as c_int;
+        let mut a_c: [*mut c_void; 5] = [
+            (&mut pnm as *mut *mut c_void) as *mut c_void, (&mut pcw as *mut *mut c_void) as *mut c_void,
+            (&mut pst as *mut *mut c_void) as *mut c_void, (&mut pcb as *mut *mut c_void) as *mut c_void,
+            (&mut m_i as *mut c_int) as *mut c_void,
+        ];
+        self.pk.ple_conv_seq.launch((32, 1, 1), (256, 1, 1), 0, s, &mut a_c);
+
         let mut n_tot = (m * HC_DIM) as c_int;
         let mut a_a: [*mut c_void; 4] = [
             (&mut h_stream as *mut *mut c_void) as *mut c_void,

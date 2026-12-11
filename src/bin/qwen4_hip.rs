@@ -17,9 +17,10 @@ use hip::mtp::MtpHip;
 use hip::ple::PleLayer1;
 use hip::engine::Qwen4HipEngine;
 use hip::fast_ops::{
-    commit_m4, commit_m5, commit_m8, prefill_tokens_fast, prefill_tokens_fast_all,
-    prefill_tokens_fast_df, prefill_tokens_range_all, step_slots_batched_m4, step_tokens_m4,
-    step_tokens_m5, step_tokens_m8, BatchedSlotInput, FastWorkspace,
+    commit_m16, commit_m4, commit_m5, commit_m8, prefill_tokens_fast, prefill_tokens_fast_all,
+    prefill_tokens_fast_df, prefill_tokens_range_all, step_slots_batched_m4, step_tokens_m16,
+    step_tokens_m4, step_tokens_m5, step_tokens_m8, sync_mtp_kv_after_m8, BatchedSlotInput,
+    FastWorkspace,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -391,9 +392,12 @@ struct SlotGpuState {
     decode_graph: Option<hip::HipGraphExec>,
     m4_graph: Option<hip::HipGraphExec>,
     m4_graph_ctx: usize,
-    commit_graphs: [Option<hip::HipGraphExec>; 7],
+    m8_graph: Option<hip::HipGraphExec>,
+    m16_graph: Option<hip::HipGraphExec>,
+    commit_graphs: [Option<hip::HipGraphExec>; 15],
     mtp_k_cache: Option<hip::GpuBuf<u16>>,
     mtp_v_cache: Option<hip::GpuBuf<u16>>,
+    mtp_max_seq: usize,
     mtp_d_multi: Option<hip::GpuBuf<f32>>,
     mtp_draft3_graph: Option<hip::HipGraphExec>,
     mtp_draft3_graph_full: Option<hip::HipGraphExec>,
@@ -410,9 +414,12 @@ impl SlotGpuState {
             decode_graph: None,
             m4_graph: None,
             m4_graph_ctx: 0,
-            commit_graphs: [None, None, None, None, None, None, None],
+            m8_graph: None,
+            m16_graph: None,
+            commit_graphs: std::array::from_fn(|_| None),
             mtp_k_cache: if has_mtp { Some(hip::GpuBuf::<u16>::alloc(kv_elems)) } else { None },
             mtp_v_cache: if has_mtp { Some(hip::GpuBuf::<u16>::alloc(kv_elems)) } else { None },
+            mtp_max_seq: max_seq,
             mtp_d_multi: if has_mtp { Some(hip::GpuBuf::<f32>::alloc(hip::engine::HC_DIM)) } else { None },
             mtp_draft3_graph: None,
             mtp_draft3_graph_full: None,
@@ -433,11 +440,14 @@ fn swap_mounted_slot(
     std::mem::swap(&mut engine.decode_graph, &mut incoming.decode_graph);
     std::mem::swap(&mut ws.m4_graph, &mut incoming.m4_graph);
     std::mem::swap(&mut ws.m4_graph_ctx, &mut incoming.m4_graph_ctx);
+    std::mem::swap(&mut ws.m8_graph, &mut incoming.m8_graph);
+    std::mem::swap(&mut ws.m16_graph, &mut incoming.m16_graph);
     std::mem::swap(&mut ws.commit_graphs, &mut incoming.commit_graphs);
     ws.snap_ptrs_init = false;
     if let Some(m) = mtp.as_mut() {
         if let Some(kc) = incoming.mtp_k_cache.as_mut() { std::mem::swap(&mut m.k_cache, kc); }
         if let Some(vc) = incoming.mtp_v_cache.as_mut() { std::mem::swap(&mut m.v_cache, vc); }
+        std::mem::swap(&mut m.max_seq, &mut incoming.mtp_max_seq);
         if let Some(dm) = incoming.mtp_d_multi.as_mut() { std::mem::swap(&mut m.d_multi, dm); }
         std::mem::swap(&mut m.draft3_graph, &mut incoming.mtp_draft3_graph);
         std::mem::swap(&mut m.draft3_graph_full, &mut incoming.mtp_draft3_graph_full);
@@ -485,9 +495,16 @@ struct ActiveSlot {
     oob_hits: usize,
     spec_rounds: usize,
     spec_accepted: usize,
+    ngram: NgramDrafter,
+    ngram_cooldown: u8,
+    ngram_gear: u8,
+    ngram_rounds: usize,
+    ngram_accepted: usize,
+    ngram16_rounds: usize,
+    ngram16_accepted: usize,
 }
 
-const PREFIX_RUNGS: [usize; 6] = [2048, 4096, 6144, 8192, 12288, 16384];
+const PREFIX_RUNGS: [usize; 4] = [4096, 8192, 12288, 16384];
 const EXACT_SNAP_MAX: usize = 16384;
 const SERVE_PF_CHUNK: usize = 1024;
 
@@ -684,11 +701,14 @@ fn serve_http(
 
     let n_slots = num_slots.max(1);
     let max_seq = engine.slot.max_seq;
+    let peer_init_seq = max_seq.min(16384);
     let t_alloc = Instant::now();
     let mut gpu_slots: Vec<Option<SlotGpuState>> = Vec::with_capacity(n_slots);
-    gpu_slots.push(None); // slot 0 is initially mounted in engine/ws/mtp
+    gpu_slots.push(None); // slot 0 is initially mounted in engine/ws/mtp with full `max_seq` (up to 128K!)
     for _ in 1..n_slots {
-        gpu_slots.push(Some(SlotGpuState::alloc(max_seq, mtp.is_some(), engine.ple.is_some())));
+        // Elastic KV allocation: start peer slots at 16K (~0.36 GiB/slot -> zero KFD GTT evictions at C=8!)
+        // and dynamically grow any peer slot up to `max_seq` (128K) on-demand if a >16K prompt arrives!
+        gpu_slots.push(Some(SlotGpuState::alloc(peer_init_seq, mtp.is_some(), engine.ple.is_some())));
     }
     // Lightweight parked carrier so all active slots can be unmounted simultaneously for Cross-Slot Batched M=8/M=16 decode
     let mut parked_state: Option<SlotGpuState> = Some(SlotGpuState::alloc(16, mtp.is_some(), engine.ple.is_some()));
@@ -961,6 +981,31 @@ fn serve_http(
                 format!("<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")
             };
             let ids = tok.encode(&formatted).unwrap_or_else(|_| vec![248045]);
+            let needed_seq = (ids.len() + incoming.creq.max_tokens + 64).min(max_seq);
+            if needed_seq > engine.slot.max_seq {
+                let new_cap = needed_seq.next_power_of_two().min(max_seq);
+                let kv_elems = new_cap * hip::engine::QSA_KV_HEADS * hip::engine::QSA_HEAD_DIM;
+                for q in 0..10 {
+                    engine.slot.qsa_k[q] = hip::GpuBuf::<u16>::alloc(kv_elems);
+                    engine.slot.qsa_v[q] = hip::GpuBuf::<u16>::alloc(kv_elems);
+                }
+                engine.slot.max_seq = new_cap;
+                engine.decode_graph = None;
+                ws.m4_graph = None;
+                ws.m4_graph_ctx = 0;
+                ws.m8_graph = None;
+                ws.m16_graph = None;
+                ws.batch_m8_graphs.clear();
+                ws.batch_m16_graphs.clear();
+                if let Some(m) = mtp.as_mut() {
+                    m.k_cache = hip::GpuBuf::<u16>::alloc(kv_elems);
+                    m.v_cache = hip::GpuBuf::<u16>::alloc(kv_elems);
+                    m.max_seq = new_cap;
+                    m.draft3_graph = None;
+                    m.draft3_graph_full = None;
+                }
+                eprintln!("[serve slot={idle_idx}] elastically grew slot KV cache -> {new_cap} tokens");
+            }
             if let Some(m) = mtp.as_mut() {
                 let prompt_oob = ids.iter().filter(|&&t| t >= 81920 && t < 248000).count();
                 m.use_shortlist = prompt_oob < 2;
@@ -1125,6 +1170,9 @@ fn serve_http(
             }
 
             if job.offset >= total {
+                let mut ngram = NgramDrafter::new();
+                let prompt_i64: Vec<i64> = job.ids.iter().map(|&t| t as i64).collect();
+                ngram.append(&prompt_i64);
                 let mut slot_req = ActiveSlot {
                     creq: job.creq,
                     tx: job.tx,
@@ -1139,6 +1187,13 @@ fn serve_http(
                     oob_hits: 0,
                     spec_rounds: 0,
                     spec_accepted: 0,
+                    ngram,
+                    ngram_cooldown: 0,
+                    ngram_gear: 0,
+                    ngram_rounds: 0,
+                    ngram_accepted: 0,
+                    ngram16_rounds: 0,
+                    ngram16_accepted: 0,
                 };
                 if slot_req.cur == EOS_IM_END || slot_req.cur == EOS_EOT || slot_req.creq.max_tokens == 0 {
                     let _ = slot_req.tx.send(StreamEv::Done {
@@ -1148,6 +1203,7 @@ fn serve_http(
                     });
                 } else {
                     slot_req.out_ids.push(slot_req.cur);
+                    slot_req.ngram.append(&[slot_req.cur as i64]);
                     let full = tok.decode(&slot_req.out_ids);
                     if !full.is_empty() && !full.contains('\u{FFFD}') {
                         slot_req.emitted_bytes = full.len();
@@ -1187,24 +1243,56 @@ fn serve_http(
             // Check if all slots in `chunk` (len >= 2) are spec-eligible
             let can_cross_batch = chunk.len() >= 2 && use_spec && mtp.is_some() && {
                 chunk.iter().all(|&sidx| {
-                    let pos = if current_slot == sidx {
-                        engine.slot.pos
+                    let (pos, sl_max) = if current_slot == sidx {
+                        (engine.slot.pos, engine.slot.max_seq)
                     } else {
-                        gpu_slots[sidx].as_ref().unwrap().slot.pos
+                        let st = &gpu_slots[sidx].as_ref().unwrap().slot;
+                        (st.pos, st.max_seq)
                     };
-                    pos + 4 <= max_seq
+                    pos + 4 <= sl_max
                 })
             };
 
             if can_cross_batch {
-                // 3a. Draft 3 tokens per slot using each slot's mounted MTP cache (~1.8 ms/slot)
+                // 3a. Draft 3 tokens per slot: zero-cost CPU N-gram (>=6-gram match) first, else 1-layer GPU MTP (~1.8 ms/slot)
                 let mut cands: Vec<[u32; 4]> = Vec::with_capacity(chunk.len());
+                let mut used_ngram: Vec<bool> = Vec::with_capacity(chunk.len());
                 for &sidx in chunk {
-                    let cur_tok = active[sidx].as_ref().unwrap().cur;
-                    mount(sidx, &mut current_slot, &mut parked_state, &mut gpu_slots, engine, ws, mtp);
-                    let start_pos = engine.slot.pos;
-                    let d3 = unsafe { mtp.as_mut().unwrap().draft_3(engine, &ws.fk, cur_tok, start_pos) };
-                    cands.push([cur_tok, d3[0], d3[1], d3[2]]);
+                    let ng_cand = {
+                        let req = active[sidx].as_mut().unwrap();
+                        let cur_tok = req.cur;
+                        if req.ngram_cooldown == 0 && req.prefill_toks >= 192 {
+                            req.ngram.propose(3).and_then(|prop| {
+                                if prop.matched_n >= 5
+                                    && prop.tokens.len() == 3
+                                    && prop.tokens.iter().all(|&t| t >= 0 && (t as usize) < hip::engine::VOCAB_SIZE)
+                                {
+                                    Some([
+                                        cur_tok,
+                                        prop.tokens[0] as u32,
+                                        prop.tokens[1] as u32,
+                                        prop.tokens[2] as u32,
+                                    ])
+                                } else {
+                                    None
+                                }
+                            })
+                        } else {
+                            req.ngram_cooldown = req.ngram_cooldown.saturating_sub(1);
+                            None
+                        }
+                    };
+                    if let Some(c4) = ng_cand {
+                        cands.push(c4);
+                        used_ngram.push(true);
+                    } else {
+                        let cur_tok = active[sidx].as_ref().unwrap().cur;
+                        mount(sidx, &mut current_slot, &mut parked_state, &mut gpu_slots, engine, ws, mtp);
+                        let start_pos = engine.slot.pos;
+                        let d3 = unsafe { mtp.as_mut().unwrap().draft_3(engine, &ws.fk, cur_tok, start_pos) };
+                        cands.push([cur_tok, d3[0], d3[1], d3[2]]);
+                        used_ngram.push(false);
+                    }
                 }
 
                 // 3b. Unmount all slots into `gpu_slots`, take the `chunk` states, and verify ALL 2..=4 slots in ONE weight pass!
@@ -1251,17 +1339,26 @@ fn serve_http(
                             req.oob_hits = 0;
                         }
                         unsafe {
-                            if out.n_acc == 4 {
-                                let m2 = (ws.h_stream.as_ptr() as *const f32)
-                                    .add((row_off + 2) * hip::engine::HC_DIM)
+                            if used_ngram[b] {
+                                sync_mtp_kv_after_m8(engine, ws, m, &cand[..out.n_acc], out.start_pos, row_off);
+                            } else {
+                                if out.n_acc == 4 {
+                                    let m2 = (ws.h_stream.as_ptr() as *const f32)
+                                        .add((row_off + 2) * hip::engine::HC_DIM)
+                                        as *const std::ffi::c_void;
+                                    m.kv_step(engine, m2, cand[3], out.start_pos + 2);
+                                }
+                                let m_last = (ws.h_stream.as_ptr() as *const f32)
+                                    .add((row_off + out.n_acc - 1) * hip::engine::HC_DIM)
                                     as *const std::ffi::c_void;
-                                m.kv_step(engine, m2, cand[3], out.start_pos + 2);
+                                m.set_multi_from_dev(engine, m_last);
                             }
-                            let m_last = (ws.h_stream.as_ptr() as *const f32)
-                                .add((row_off + out.n_acc - 1) * hip::engine::HC_DIM)
-                                as *const std::ffi::c_void;
-                            m.set_multi_from_dev(engine, m_last);
                         }
+                    }
+                    if used_ngram[b] {
+                        req.ngram_cooldown = if out.n_acc >= 3 { 0 } else { 2 };
+                        req.ngram_rounds += 1;
+                        req.ngram_accepted += out.n_acc;
                     }
 
                     let mut finished = false;
@@ -1274,6 +1371,7 @@ fn serve_http(
                             break;
                         }
                         req.out_ids.push(t);
+                        req.ngram.append(&[t as i64]);
                     }
                     if !finished {
                         if out.next_tok == EOS_IM_END || out.next_tok == EOS_EOT || req.out_ids.len() >= req.creq.max_tokens {
@@ -1281,6 +1379,7 @@ fn serve_http(
                         } else {
                             req.cur = out.next_tok;
                             req.out_ids.push(out.next_tok);
+                            req.ngram.append(&[out.next_tok as i64]);
                             if req.out_ids.len() >= req.creq.max_tokens {
                                 finished = true;
                             }
@@ -1337,7 +1436,185 @@ fn serve_http(
                 mount(sidx, &mut current_slot, &mut parked_state, &mut gpu_slots, engine, ws, mtp);
 
                 let mut finished = false;
-                if use_spec && mtp.is_some() && engine.slot.pos + 4 <= engine.slot.max_seq {
+                // 3-Gear Dynamic Auto-Transmission (Single-Slot Hybrid):
+                // - Gear 3 (M=16): Zero-draft-cost N-gram M=16 HipGraph when >=8-gram match or upshifted from M=8 (15 draft tokens).
+                // - Gear 2 (M=8):  Zero-draft-cost N-gram M=8 HipGraph when >=5-gram match (7 draft tokens).
+                // - Gear 1 (M=4):  Fast HipGraph M=4 MTP speculative gear for general tokens (instant cooldown on divergence).
+                enum NgramGearCand {
+                    M16([u32; 16]),
+                    M8([u32; 8]),
+                }
+                let ngram_cand: Option<NgramGearCand> = if use_spec
+                    && chunk.len() == 1
+                    && req.ngram_cooldown == 0
+                    && req.prefill_toks >= 192
+                {
+                    req.ngram.propose(15).and_then(|prop| {
+                        let valid_all = prop.tokens.iter().all(|&t| t >= 0 && (t as usize) < hip::engine::VOCAB_SIZE);
+                        if !valid_all {
+                            return None;
+                        }
+                        if (prop.matched_n >= 8 || req.ngram_gear >= 1)
+                            && prop.matched_n >= 5
+                            && prop.tokens.len() == 15
+                            && engine.slot.pos + 16 <= engine.slot.max_seq
+                        {
+                            let mut c = [0u32; 16];
+                            c[0] = req.cur;
+                            for i in 0..15 {
+                                c[i + 1] = prop.tokens[i] as u32;
+                            }
+                            Some(NgramGearCand::M16(c))
+                        } else if prop.matched_n >= 5
+                            && prop.tokens.len() >= 7
+                            && engine.slot.pos + 8 <= engine.slot.max_seq
+                        {
+                            Some(NgramGearCand::M8([
+                                req.cur,
+                                prop.tokens[0] as u32,
+                                prop.tokens[1] as u32,
+                                prop.tokens[2] as u32,
+                                prop.tokens[3] as u32,
+                                prop.tokens[4] as u32,
+                                prop.tokens[5] as u32,
+                                prop.tokens[6] as u32,
+                            ]))
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                };
+
+                if let Some(NgramGearCand::M16(cand16)) = ngram_cand {
+                    let start_pos = engine.slot.pos;
+                    let verify = unsafe { step_tokens_m16(engine, ws, &cand16) };
+                    let mut n_acc = 1usize;
+                    let mut next_tok = verify[0];
+                    for k in 0..15 {
+                        if verify[k] == cand16[k + 1] {
+                            n_acc += 1;
+                            next_tok = verify[k + 1];
+                        } else {
+                            break;
+                        }
+                    }
+                    unsafe { commit_m16(engine, ws, n_acc); }
+                    if let Some(ple) = engine.ple.as_mut() {
+                        unsafe { ple.rollback_and_replay(&engine.stream, n_acc, &cand16); }
+                    }
+                    if let Some(m) = mtp.as_mut() {
+                        if next_tok >= 81920 && next_tok < 248000 {
+                            req.oob_hits += 1;
+                            if req.oob_hits >= 2 { m.use_shortlist = false; }
+                        } else if n_acc >= 2 {
+                            req.oob_hits = 0;
+                        }
+                        unsafe {
+                            sync_mtp_kv_after_m8(engine, ws, m, &cand16[..n_acc], start_pos, 0);
+                        }
+                    }
+                    if n_acc >= 12 {
+                        req.ngram_gear = 1;
+                        req.ngram_cooldown = 0;
+                    } else if n_acc >= 6 {
+                        req.ngram_gear = 0;
+                        req.ngram_cooldown = 0;
+                    } else {
+                        req.ngram_gear = 0;
+                        req.ngram_cooldown = 3;
+                    }
+                    req.spec_rounds += 1;
+                    req.spec_accepted += n_acc;
+                    req.ngram16_rounds += 1;
+                    req.ngram16_accepted += n_acc;
+                    for k in 1..n_acc {
+                        let t = cand16[k];
+                        if t == EOS_IM_END || t == EOS_EOT || req.out_ids.len() >= req.creq.max_tokens {
+                            finished = true;
+                            break;
+                        }
+                        req.out_ids.push(t);
+                        req.ngram.append(&[t as i64]);
+                    }
+                    if !finished {
+                        if next_tok == EOS_IM_END || next_tok == EOS_EOT || req.out_ids.len() >= req.creq.max_tokens {
+                            finished = true;
+                        } else {
+                            req.cur = next_tok;
+                            req.out_ids.push(next_tok);
+                            req.ngram.append(&[next_tok as i64]);
+                            if req.out_ids.len() >= req.creq.max_tokens { finished = true; }
+                        }
+                    }
+                } else if let Some(NgramGearCand::M8(cand8)) = ngram_cand {
+                    let start_pos = engine.slot.pos;
+                    let verify = unsafe { step_tokens_m8(engine, ws, &cand8) };
+                    let mut n_acc = 1usize;
+                    let mut next_tok = verify[0];
+                    for k in 0..7 {
+                        if verify[k] == cand8[k + 1] {
+                            n_acc += 1;
+                            next_tok = verify[k + 1];
+                        } else {
+                            break;
+                        }
+                    }
+                    unsafe { commit_m8(engine, ws, n_acc); }
+                    if let Some(ple) = engine.ple.as_mut() {
+                        unsafe { ple.rollback_and_replay(&engine.stream, n_acc, &cand8); }
+                    }
+                    if let Some(m) = mtp.as_mut() {
+                        if next_tok >= 81920 && next_tok < 248000 {
+                            req.oob_hits += 1;
+                            if req.oob_hits >= 2 { m.use_shortlist = false; }
+                        } else if n_acc >= 2 {
+                            req.oob_hits = 0;
+                        }
+                        unsafe {
+                            sync_mtp_kv_after_m8(engine, ws, m, &cand8[..n_acc], start_pos, 0);
+                        }
+                    }
+                    if n_acc == 8 {
+                        req.ngram_gear = 1;
+                        req.ngram_cooldown = 0;
+                    } else if n_acc >= 4 {
+                        req.ngram_gear = 0;
+                        req.ngram_cooldown = 0;
+                    } else if n_acc >= 2 {
+                        req.ngram_gear = 0;
+                        req.ngram_cooldown = 1;
+                    } else {
+                        req.ngram_gear = 0;
+                        req.ngram_cooldown = 3;
+                    }
+                    req.spec_rounds += 1;
+                    req.spec_accepted += n_acc;
+                    req.ngram_rounds += 1;
+                    req.ngram_accepted += n_acc;
+                    for k in 1..n_acc {
+                        let t = cand8[k];
+                        if t == EOS_IM_END || t == EOS_EOT || req.out_ids.len() >= req.creq.max_tokens {
+                            finished = true;
+                            break;
+                        }
+                        req.out_ids.push(t);
+                        req.ngram.append(&[t as i64]);
+                    }
+                    if !finished {
+                        if next_tok == EOS_IM_END || next_tok == EOS_EOT || req.out_ids.len() >= req.creq.max_tokens {
+                            finished = true;
+                        } else {
+                            req.cur = next_tok;
+                            req.out_ids.push(next_tok);
+                            req.ngram.append(&[next_tok as i64]);
+                            if req.out_ids.len() >= req.creq.max_tokens { finished = true; }
+                        }
+                    }
+                } else if use_spec && mtp.is_some() && engine.slot.pos + 4 <= engine.slot.max_seq {
+                    req.ngram_gear = 0;
+                    req.ngram_cooldown = req.ngram_cooldown.saturating_sub(1);
                     let start_pos = engine.slot.pos;
                     let d3 = {
                         let m = mtp.as_mut().unwrap();
@@ -1384,6 +1661,7 @@ fn serve_http(
                             break;
                         }
                         req.out_ids.push(t);
+                        req.ngram.append(&[t as i64]);
                     }
                     if !finished {
                         if next_tok == EOS_IM_END || next_tok == EOS_EOT || req.out_ids.len() >= req.creq.max_tokens {
@@ -1391,6 +1669,7 @@ fn serve_http(
                         } else {
                             req.cur = next_tok;
                             req.out_ids.push(next_tok);
+                            req.ngram.append(&[next_tok as i64]);
                             if req.out_ids.len() >= req.creq.max_tokens { finished = true; }
                         }
                     }
@@ -1401,6 +1680,7 @@ fn serve_http(
                     } else {
                         req.cur = next_tok;
                         req.out_ids.push(next_tok);
+                        req.ngram.append(&[next_tok as i64]);
                         if req.out_ids.len() >= req.creq.max_tokens { finished = true; }
                     }
                 } else {
@@ -1422,7 +1702,7 @@ fn serve_http(
                     let avg_acc = if req.spec_rounds > 0 { req.spec_accepted as f64 / req.spec_rounds as f64 } else { 1.0 };
                     let eff_pf_toks = req.prefill_toks.saturating_sub(req.cached_prefix_toks);
                     println!(
-                        "[serve slot={sidx} batch=1] pf={}/{} tok (cached={}, {:.2}s, {:.0} eff_tok/s) | gen={} tok in {:.2}s ({:.1} tok/s, avg_acc={:.2}, tools={}, stream={})",
+                        "[serve slot={sidx} batch=1] pf={}/{} tok (cached={}, {:.2}s, {:.0} eff_tok/s) | gen={} tok in {:.2}s ({:.1} tok/s, avg_acc={:.2}, ng_m8={}/{}, ng_m16={}/{}, tools={}, stream={})",
                         eff_pf_toks,
                         req.prefill_toks,
                         req.cached_prefix_toks,
@@ -1432,6 +1712,10 @@ fn serve_http(
                         gen_s,
                         tps,
                         avg_acc,
+                        req.ngram_accepted,
+                        req.ngram_rounds,
+                        req.ngram16_accepted,
+                        req.ngram16_rounds,
                         req.creq.has_tools,
                         req.creq.stream
                     );
