@@ -10997,3 +10997,265 @@ extern "C" __global__ void qsa_online_finalize_bf16(
     float inv = (l > 0.0f) ? (1.0f / l) : 0.0f;
     o_kv_bf16[idx] = f32_to_bf16(o_acc[idx] * inv);
 }
+
+
+// ============================================================================
+// Wave-5 Prefill Fused BF16 HyperConnections (Zero F32 xn / Zero F32 gate / Fused Inject)
+// Cuts HC prefill memory traffic by ~2.7x (1,374 MB -> ~500 MB per call)
+// ============================================================================
+extern "C" __global__ void hc_combine_norm_bf16_inj_fp8(
+    const float* __restrict__ h_prev,       // [M, 8192]
+    const float* __restrict__ block_out,    // [M, 2048]
+    const float* __restrict__ prev_inj,     // [M, 4]
+    const float* __restrict__ norm_w,       // [8192]
+    const u8*    __restrict__ w_inj_fp8,    // [4, 8192] FP8 E4M3
+    const float* __restrict__ s_inj_f32,    // [4] F32 scale
+    float*       __restrict__ h_out,        // [M, 8192]
+    u16*         __restrict__ xn_bf16,      // [M, 8192] BF16
+    float*       __restrict__ inj_part,     // [M, 4, 4] F32
+    int has_prev
+) {
+    u32 m = bid_x() >> 2;
+    u32 s = bid_x() & 3u;
+    u32 t = tid_x();
+    u32 wid = t >> 5;
+    u32 lid = t & 31u;
+
+    __shared__ float fp8_lut[256];
+    fp8_lut[t] = fp8_e4m3_init(t);
+
+    float scale = 1.0f;
+    if (has_prev && prev_inj) {
+        float z = prev_inj[(u64)m * 4ull + s] * 0.25f;
+        scale = 2.0f * fast_sigmoid(z);
+    }
+
+    u64 stream_off = (u64)m * 8192ull + (u64)s * 2048ull;
+    const float* src = h_prev    + stream_off;
+    const float* blk = block_out + (u64)m * 2048ull;
+    const float* nw  = norm_w    + (u64)s * 2048ull;
+    float* hout      = h_out     + stream_off;
+    u16*   xout16    = xn_bf16   + stream_off;
+
+    typedef float f32x4 __attribute__((ext_vector_type(4)));
+    typedef u32   u32x2 __attribute__((ext_vector_type(2)));
+    int v4_0 = (int)(wid * 64u + lid);
+    int v4_1 = v4_0 + 32;
+    f32x4 s0 = ((const f32x4*)src)[v4_0];
+    f32x4 s1 = ((const f32x4*)src)[v4_1];
+    if (has_prev) {
+        f32x4 b0 = ((const f32x4*)blk)[v4_0];
+        f32x4 b1 = ((const f32x4*)blk)[v4_1];
+        s0 += b0 * scale;
+        s1 += b1 * scale;
+    }
+    ((f32x4*)hout)[v4_0] = s0;
+    ((f32x4*)hout)[v4_1] = s1;
+
+    float ss = s0.x*s0.x + s0.y*s0.y + s0.z*s0.z + s0.w*s0.w
+             + s1.x*s1.x + s1.y*s1.y + s1.z*s1.z + s1.w*s1.w;
+    ss = wave32_sum(ss);
+    __shared__ float smem[8];
+    if (lid == 0u) smem[wid] = ss;
+    barrier();
+    if (t == 0u) {
+        float acc = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) acc += smem[k];
+        smem[0] = 1.0f / __builtin_sqrtf(acc * (1.0f / 2048.0f) + 1e-6f);
+    }
+    barrier();
+    float inv_rms = smem[0];
+
+    f32x4 nw0 = ((const f32x4*)nw)[v4_0];
+    f32x4 nw1 = ((const f32x4*)nw)[v4_1];
+    float v[8] = {
+        s0.x * inv_rms * (1.0f + nw0.x), s0.y * inv_rms * (1.0f + nw0.y),
+        s0.z * inv_rms * (1.0f + nw0.z), s0.w * inv_rms * (1.0f + nw0.w),
+        s1.x * inv_rms * (1.0f + nw1.x), s1.y * inv_rms * (1.0f + nw1.y),
+        s1.z * inv_rms * (1.0f + nw1.z), s1.w * inv_rms * (1.0f + nw1.w),
+    };
+    u32x2 p0 = {
+        (u32)f32_to_bf16(v[0]) | ((u32)f32_to_bf16(v[1]) << 16),
+        (u32)f32_to_bf16(v[2]) | ((u32)f32_to_bf16(v[3]) << 16)
+    };
+    u32x2 p1 = {
+        (u32)f32_to_bf16(v[4]) | ((u32)f32_to_bf16(v[5]) << 16),
+        (u32)f32_to_bf16(v[6]) | ((u32)f32_to_bf16(v[7]) << 16)
+    };
+    ((u32x2*)xout16)[v4_0] = p0;
+    ((u32x2*)xout16)[v4_1] = p1;
+
+    float inj_acc[4] = {0.f, 0.f, 0.f, 0.f};
+    u64 s_u32_base = (u64)s * 512ull;
+    #pragma unroll
+    for (int o = 0; o < 4; ++o) {
+        const u32* wp = (const u32*)(w_inj_fp8 + (u64)o * 8192ull) + s_u32_base;
+        u32 w0 = wp[v4_0];
+        u32 w1 = wp[v4_1];
+        float a = 0.0f;
+        a += v[0] * fp8_lut[w0 & 0xFFu];
+        a += v[1] * fp8_lut[(w0 >> 8) & 0xFFu];
+        a += v[2] * fp8_lut[(w0 >> 16) & 0xFFu];
+        a += v[3] * fp8_lut[(w0 >> 24) & 0xFFu];
+        a += v[4] * fp8_lut[w1 & 0xFFu];
+        a += v[5] * fp8_lut[(w1 >> 8) & 0xFFu];
+        a += v[6] * fp8_lut[(w1 >> 16) & 0xFFu];
+        a += v[7] * fp8_lut[(w1 >> 24) & 0xFFu];
+        inj_acc[o] = a;
+    }
+
+    __shared__ float inj_s[4][8];
+    #pragma unroll
+    for (int o = 0; o < 4; ++o) {
+        float ws = wave32_sum(inj_acc[o]);
+        if (lid == 0u) inj_s[o][wid] = ws;
+    }
+    barrier();
+    if (t < 4u) {
+        float sum = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) sum += inj_s[t][k];
+        inj_part[((u64)m * 4ull + (u64)s) * 4ull + (u64)t] = sum * s_inj_f32[t];
+    }
+}
+
+extern "C" __global__ void hc_combine_norm_bf16_inj_bf16(
+    const float* __restrict__ h_prev,
+    const float* __restrict__ block_out,
+    const float* __restrict__ prev_inj,
+    const float* __restrict__ norm_w,
+    const u16*   __restrict__ w_inj_bf16,
+    float*       __restrict__ h_out,
+    u16*         __restrict__ xn_bf16,
+    float*       __restrict__ inj_part,
+    int has_prev
+) {
+    u32 m = bid_x() >> 2;
+    u32 s = bid_x() & 3u;
+    u32 t = tid_x();
+    u32 wid = t >> 5;
+    u32 lid = t & 31u;
+
+    float scale = 1.0f;
+    if (has_prev && prev_inj) {
+        float z = prev_inj[(u64)m * 4ull + s] * 0.25f;
+        scale = 2.0f * fast_sigmoid(z);
+    }
+
+    u64 stream_off = (u64)m * 8192ull + (u64)s * 2048ull;
+    const float* src = h_prev    + stream_off;
+    const float* blk = block_out + (u64)m * 2048ull;
+    const float* nw  = norm_w    + (u64)s * 2048ull;
+    float* hout      = h_out     + stream_off;
+    u16*   xout16    = xn_bf16   + stream_off;
+
+    typedef float f32x4 __attribute__((ext_vector_type(4)));
+    int base_i = (int)(wid * 256u + lid * 8u);
+    int base_v4 = base_i >> 2;
+    f32x4 s0 = ((const f32x4*)src)[base_v4 + 0];
+    f32x4 s1 = ((const f32x4*)src)[base_v4 + 1];
+    if (has_prev) {
+        f32x4 b0 = ((const f32x4*)blk)[base_v4 + 0];
+        f32x4 b1 = ((const f32x4*)blk)[base_v4 + 1];
+        s0 += b0 * scale;
+        s1 += b1 * scale;
+    }
+    ((f32x4*)hout)[base_v4 + 0] = s0;
+    ((f32x4*)hout)[base_v4 + 1] = s1;
+
+    float ss = s0.x*s0.x + s0.y*s0.y + s0.z*s0.z + s0.w*s0.w
+             + s1.x*s1.x + s1.y*s1.y + s1.z*s1.z + s1.w*s1.w;
+    ss = wave32_sum(ss);
+    __shared__ float smem[8];
+    if (lid == 0u) smem[wid] = ss;
+    barrier();
+    if (t == 0u) {
+        float acc = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) acc += smem[k];
+        smem[0] = 1.0f / __builtin_sqrtf(acc * (1.0f / 2048.0f) + 1e-6f);
+    }
+    barrier();
+    float inv_rms = smem[0];
+
+    f32x4 nw0 = ((const f32x4*)nw)[base_v4 + 0];
+    f32x4 nw1 = ((const f32x4*)nw)[base_v4 + 1];
+    float v[8] = {
+        s0.x * inv_rms * (1.0f + nw0.x), s0.y * inv_rms * (1.0f + nw0.y),
+        s0.z * inv_rms * (1.0f + nw0.z), s0.w * inv_rms * (1.0f + nw0.w),
+        s1.x * inv_rms * (1.0f + nw1.x), s1.y * inv_rms * (1.0f + nw1.y),
+        s1.z * inv_rms * (1.0f + nw1.z), s1.w * inv_rms * (1.0f + nw1.w),
+    };
+    u32 b01 = (u32)f32_to_bf16(v[0]) | ((u32)f32_to_bf16(v[1]) << 16);
+    u32 b23 = (u32)f32_to_bf16(v[2]) | ((u32)f32_to_bf16(v[3]) << 16);
+    u32 b45 = (u32)f32_to_bf16(v[4]) | ((u32)f32_to_bf16(v[5]) << 16);
+    u32 b67 = (u32)f32_to_bf16(v[6]) | ((u32)f32_to_bf16(v[7]) << 16);
+    u32x4 pack = {b01, b23, b45, b67};
+    ((u32x4*)xout16)[base_i >> 3] = pack;
+
+    float inj_acc[4] = {0.f, 0.f, 0.f, 0.f};
+    u64 s_col = (u64)s * 2048ull + (u64)base_i;
+    #pragma unroll
+    for (int o = 0; o < 4; ++o) {
+        const u16* wp = w_inj_bf16 + (u64)o * 8192ull + s_col;
+        float a = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) a += v[i] * bf16_to_f32(wp[i]);
+        inj_acc[o] = a;
+    }
+
+    __shared__ float inj_s[4][8];
+    #pragma unroll
+    for (int o = 0; o < 4; ++o) {
+        float ws = wave32_sum(inj_acc[o]);
+        if (lid == 0u) inj_s[o][wid] = ws;
+    }
+    barrier();
+    if (t < 4u) {
+        float sum = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) sum += inj_s[t][k];
+        inj_part[((u64)m * 4ull + (u64)s) * 4ull + (u64)t] = sum;
+    }
+}
+
+extern "C" __global__ void hc_inj_reduce_m(
+    const float* __restrict__ inj_part, // [M, 4, 4]
+    float*       __restrict__ inj_out,  // [M, 4]
+    int M
+) {
+    int idx = (int)(bid_x() * 256u + tid_x());
+    if (idx >= M * 4) return;
+    int m = idx >> 2;
+    int o = idx & 3;
+    const float* base = inj_part + (u64)m * 16ull;
+    inj_out[idx] = base[0 * 4 + o] + base[1 * 4 + o] + base[2 * 4 + o] + base[3 * 4 + o];
+}
+
+extern "C" __global__ void hc_up_mix_bf16(
+    const u16* __restrict__ gate_bf16, // [M, 8192] BF16
+    const u16* __restrict__ xn_bf16,   // [M, 8192] BF16
+    float*     __restrict__ y          // [M, 2048] F32
+) {
+    typedef float f32x4 __attribute__((ext_vector_type(4)));
+    typedef u32   u32x2 __attribute__((ext_vector_type(2)));
+    u32 m = bid_y();
+    int v4 = (int)(bid_x() * 256u + tid_x());
+    if (v4 >= 512) return;
+    const u32x2* gm = (const u32x2*)(gate_bf16 + (u64)m * 8192ull);
+    const u32x2* xm = (const u32x2*)(xn_bf16   + (u64)m * 8192ull);
+    float m0 = 0.0f, m1 = 0.0f, m2 = 0.0f, m3 = 0.0f;
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        int idx = s * 512 + v4;
+        u32x2 g = gm[idx];
+        u32x2 x = xm[idx];
+        m0 += fast_sigmoid(bf16_to_f32((u16)(g.x & 0xFFFFu))) * bf16_to_f32((u16)(x.x & 0xFFFFu));
+        m1 += fast_sigmoid(bf16_to_f32((u16)(g.x >> 16)))      * bf16_to_f32((u16)(x.x >> 16));
+        m2 += fast_sigmoid(bf16_to_f32((u16)(g.y & 0xFFFFu))) * bf16_to_f32((u16)(x.y & 0xFFFFu));
+        m3 += fast_sigmoid(bf16_to_f32((u16)(g.y >> 16)))      * bf16_to_f32((u16)(x.y >> 16));
+    }
+    f32x4 out = {0.25f * m0, 0.25f * m1, 0.25f * m2, 0.25f * m3};
+    ((f32x4*)(y + (u64)m * 2048ull))[v4] = out;
+}

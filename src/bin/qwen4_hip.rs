@@ -18,9 +18,9 @@ use hip::ple::PleLayer1;
 use hip::engine::Qwen4HipEngine;
 use hip::fast_ops::{
     commit_m16, commit_m4, commit_m5, commit_m8, prefill_tokens_fast, prefill_tokens_fast_all,
-    prefill_tokens_fast_df, prefill_tokens_range_all, step_slots_batched_m4, step_tokens_m16,
-    step_tokens_m4, step_tokens_m5, step_tokens_m8, sync_mtp_kv_after_m8, BatchedSlotInput,
-    FastWorkspace,
+    prefill_tokens_fast_df, prefill_tokens_range_all, step_slots_batched_m2, step_slots_batched_m4,
+    step_tokens_m16, step_tokens_m4, step_tokens_m5, step_tokens_m8, sync_mtp_kv_after_m8,
+    BatchedSlotInput, FastWorkspace,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -399,6 +399,8 @@ struct SlotGpuState {
     mtp_v_cache: Option<hip::GpuBuf<u16>>,
     mtp_max_seq: usize,
     mtp_d_multi: Option<hip::GpuBuf<f32>>,
+    mtp_draft1_graph: Option<hip::HipGraphExec>,
+    mtp_draft1_graph_full: Option<hip::HipGraphExec>,
     mtp_draft3_graph: Option<hip::HipGraphExec>,
     mtp_draft3_graph_full: Option<hip::HipGraphExec>,
     mtp_use_shortlist: bool,
@@ -421,6 +423,8 @@ impl SlotGpuState {
             mtp_v_cache: if has_mtp { Some(hip::GpuBuf::<u16>::alloc(kv_elems)) } else { None },
             mtp_max_seq: max_seq,
             mtp_d_multi: if has_mtp { Some(hip::GpuBuf::<f32>::alloc(hip::engine::HC_DIM)) } else { None },
+            mtp_draft1_graph: None,
+            mtp_draft1_graph_full: None,
             mtp_draft3_graph: None,
             mtp_draft3_graph_full: None,
             mtp_use_shortlist: true,
@@ -449,6 +453,8 @@ fn swap_mounted_slot(
         if let Some(vc) = incoming.mtp_v_cache.as_mut() { std::mem::swap(&mut m.v_cache, vc); }
         std::mem::swap(&mut m.max_seq, &mut incoming.mtp_max_seq);
         if let Some(dm) = incoming.mtp_d_multi.as_mut() { std::mem::swap(&mut m.d_multi, dm); }
+        std::mem::swap(&mut m.draft1_graph, &mut incoming.mtp_draft1_graph);
+        std::mem::swap(&mut m.draft1_graph_full, &mut incoming.mtp_draft1_graph_full);
         std::mem::swap(&mut m.draft3_graph, &mut incoming.mtp_draft3_graph);
         std::mem::swap(&mut m.draft3_graph_full, &mut incoming.mtp_draft3_graph_full);
         std::mem::swap(&mut m.use_shortlist, &mut incoming.mtp_use_shortlist);
@@ -997,10 +1003,13 @@ fn serve_http(
                 ws.m16_graph = None;
                 ws.batch_m8_graphs.clear();
                 ws.batch_m16_graphs.clear();
+                ws.batch_m2_graphs.clear();
                 if let Some(m) = mtp.as_mut() {
                     m.k_cache = hip::GpuBuf::<u16>::alloc(kv_elems);
                     m.v_cache = hip::GpuBuf::<u16>::alloc(kv_elems);
                     m.max_seq = new_cap;
+                    m.draft1_graph = None;
+                    m.draft1_graph_full = None;
                     m.draft3_graph = None;
                     m.draft3_graph_full = None;
                 }
@@ -1232,16 +1241,200 @@ fn serve_http(
         }
 
         // 3. Advance all active decoding slots:
-        //    - >= 2 spec-eligible slots: Cross-Slot Batched M=8 (2 slots) or M=16 (3-4 slots) single-weight-pass MTP verify!
-        //    - 1 slot (or non-spec fallback): HipGraphExec M=4 single-slot fast path.
+        //    - 5..=8 spec-eligible slots: Cross-Slot Batched M=16 (2 tok/slot) single-weight-pass MTP/N-gram verify!
+        //    - 2..=4 spec-eligible slots: Cross-Slot Batched M=8 (2 slots) or M=16 (3-4 slots) 4 tok/slot single-weight-pass verify!
+        //    - 1 slot (or non-spec fallback): HipGraphExec 3-gear M=4/M=8/M=16 single-slot fast path.
         let active_indices: Vec<usize> = (0..n_slots).filter(|&i| active[i].is_some()).collect();
         if active_indices.is_empty() {
             continue;
         }
 
-        for chunk in active_indices.chunks(4) {
-            // Check if all slots in `chunk` (len >= 2) are spec-eligible
-            let can_cross_batch = chunk.len() >= 2 && use_spec && mtp.is_some() && {
+        for chunk in active_indices.chunks(8) {
+            // Check if 5..=8 slots can run single-weight-pass M=16 (2 tok/slot)
+            let can_cross_batch_m2 = chunk.len() >= 5 && use_spec && mtp.is_some() && {
+                chunk.iter().all(|&sidx| {
+                    let (pos, sl_max) = if current_slot == sidx {
+                        (engine.slot.pos, engine.slot.max_seq)
+                    } else {
+                        let st = &gpu_slots[sidx].as_ref().unwrap().slot;
+                        (st.pos, st.max_seq)
+                    };
+                    pos + 2 <= sl_max
+                })
+            };
+
+            if can_cross_batch_m2 {
+                // 3a-m2. Draft 1 token per slot: zero-cost CPU N-gram (>=5-gram match) first, else 1-step GPU MTP (~0.6 ms/slot)
+                let mut cands: Vec<[u32; 4]> = Vec::with_capacity(chunk.len());
+                let mut used_ngram: Vec<bool> = Vec::with_capacity(chunk.len());
+                for &sidx in chunk {
+                    let ng_cand = {
+                        let req = active[sidx].as_mut().unwrap();
+                        let cur_tok = req.cur;
+                        if req.ngram_cooldown == 0 && req.prefill_toks >= 192 {
+                            req.ngram.propose(1).and_then(|prop| {
+                                if prop.matched_n >= 5
+                                    && prop.tokens.len() == 1
+                                    && prop.tokens[0] >= 0
+                                    && (prop.tokens[0] as usize) < hip::engine::VOCAB_SIZE
+                                {
+                                    Some([cur_tok, prop.tokens[0] as u32, 0, 0])
+                                } else {
+                                    None
+                                }
+                            })
+                        } else {
+                            req.ngram_cooldown = req.ngram_cooldown.saturating_sub(1);
+                            None
+                        }
+                    };
+                    if let Some(c2) = ng_cand {
+                        cands.push(c2);
+                        used_ngram.push(true);
+                    } else {
+                        let cur_tok = active[sidx].as_ref().unwrap().cur;
+                        mount(sidx, &mut current_slot, &mut parked_state, &mut gpu_slots, engine, ws, mtp);
+                        let start_pos = engine.slot.pos;
+                        let d1 = unsafe { mtp.as_mut().unwrap().draft_1(engine, &ws.fk, cur_tok, start_pos) };
+                        cands.push([cur_tok, d1, 0, 0]);
+                        used_ngram.push(false);
+                    }
+                }
+
+                // 3b-m2. Unmount all slots and verify ALL 5..=8 slots (2 tok/slot = M=16) in ONE single weight pass!
+                unmount_all(&mut current_slot, &mut parked_state, &mut gpu_slots, engine, ws, mtp);
+                let mut taken_states: Vec<SlotGpuState> = chunk
+                    .iter()
+                    .map(|&sidx| gpu_slots[sidx].take().unwrap())
+                    .collect();
+
+                let outcomes = {
+                    let mut inputs: Vec<BatchedSlotInput<'_>> = taken_states
+                        .iter_mut()
+                        .enumerate()
+                        .map(|(b, st)| BatchedSlotInput {
+                            slot: &mut st.slot,
+                            ple_conv: st.ple_conv_state.as_mut(),
+                            ple_prev2: &mut st.ple_prev2,
+                            cand: cands[b],
+                        })
+                        .collect();
+                    unsafe { step_slots_batched_m2(engine, ws, &mut inputs) }
+                };
+
+                for (&sidx, st) in chunk.iter().zip(taken_states.into_iter()) {
+                    gpu_slots[sidx] = Some(st);
+                }
+
+                // 3c-m2. Update each slot's MTP drafter from ws.h_stream[(b * 2 + ...) * HC_DIM] and stream tokens!
+                for (b, &sidx) in chunk.iter().enumerate() {
+                    let mut req = match active[sidx].take() {
+                        Some(r) => r,
+                        None => continue,
+                    };
+                    let out = outcomes[b];
+                    let cand = cands[b];
+                    let row_off = b * 2;
+
+                    mount(sidx, &mut current_slot, &mut parked_state, &mut gpu_slots, engine, ws, mtp);
+                    if let Some(m) = mtp.as_mut() {
+                        if out.next_tok >= 81920 && out.next_tok < 248000 {
+                            req.oob_hits += 1;
+                            if req.oob_hits >= 2 { m.use_shortlist = false; }
+                        } else if out.n_acc >= 2 {
+                            req.oob_hits = 0;
+                        }
+                        unsafe {
+                            if used_ngram[b] {
+                                sync_mtp_kv_after_m8(engine, ws, m, &cand[..out.n_acc], out.start_pos, row_off);
+                            } else {
+                                if out.n_acc == 2 {
+                                    let m0 = (ws.h_stream.as_ptr() as *const f32)
+                                        .add(row_off * hip::engine::HC_DIM)
+                                        as *const std::ffi::c_void;
+                                    m.kv_step(engine, m0, cand[1], out.start_pos);
+                                }
+                                let m_last = (ws.h_stream.as_ptr() as *const f32)
+                                    .add((row_off + out.n_acc - 1) * hip::engine::HC_DIM)
+                                    as *const std::ffi::c_void;
+                                m.set_multi_from_dev(engine, m_last);
+                            }
+                        }
+                    }
+                    if used_ngram[b] {
+                        req.ngram_cooldown = if out.n_acc == 2 { 0 } else { 2 };
+                        req.ngram_rounds += 1;
+                        req.ngram_accepted += out.n_acc;
+                    }
+
+                    let mut finished = false;
+                    req.spec_rounds += 1;
+                    req.spec_accepted += out.n_acc;
+                    for k in 1..out.n_acc {
+                        let t = cand[k];
+                        if t == EOS_IM_END || t == EOS_EOT || req.out_ids.len() >= req.creq.max_tokens {
+                            finished = true;
+                            break;
+                        }
+                        req.out_ids.push(t);
+                        req.ngram.append(&[t as i64]);
+                    }
+                    if !finished {
+                        if out.next_tok == EOS_IM_END || out.next_tok == EOS_EOT || req.out_ids.len() >= req.creq.max_tokens {
+                            finished = true;
+                        } else {
+                            req.cur = out.next_tok;
+                            req.out_ids.push(out.next_tok);
+                            req.ngram.append(&[out.next_tok as i64]);
+                            if req.out_ids.len() >= req.creq.max_tokens {
+                                finished = true;
+                            }
+                        }
+                    }
+
+                    let full = tok.decode(&req.out_ids);
+                    if full.len() > req.emitted_bytes && !full[req.emitted_bytes..].contains('\u{FFFD}') {
+                        let delta = full[req.emitted_bytes..].to_string();
+                        req.emitted_bytes = full.len();
+                        if req.tx.send(StreamEv::Delta(delta)).is_err() {
+                            finished = true;
+                        }
+                    }
+
+                    if finished {
+                        let gen_s = req.t0.elapsed().as_secs_f64();
+                        let tps = if gen_s > 0.0 { req.out_ids.len() as f64 / gen_s } else { 0.0 };
+                        let avg_acc = if req.spec_rounds > 0 { req.spec_accepted as f64 / req.spec_rounds as f64 } else { 1.0 };
+                        let eff_pf_toks = req.prefill_toks.saturating_sub(req.cached_prefix_toks);
+                        println!(
+                            "[serve slot={sidx} batch={}m2] pf={}/{} tok (cached={}, {:.2}s, {:.0} eff_tok/s) | gen={} tok in {:.2}s ({:.1} tok/s, avg_acc={:.2}, tools={}, stream={})",
+                            chunk.len(),
+                            eff_pf_toks,
+                            req.prefill_toks,
+                            req.cached_prefix_toks,
+                            req.prefill_s,
+                            eff_pf_toks as f64 / req.prefill_s.max(1e-6),
+                            req.out_ids.len(),
+                            gen_s,
+                            tps,
+                            avg_acc,
+                            req.creq.has_tools,
+                            req.creq.stream
+                        );
+                        let _ = req.tx.send(StreamEv::Done {
+                            full_text: full,
+                            prefill_toks: req.prefill_toks,
+                            gen_toks: req.out_ids.len(),
+                        });
+                    } else {
+                        active[sidx] = Some(req);
+                    }
+                }
+                continue;
+            }
+
+            // Check if all slots in `chunk` (len 2..=4) are spec-eligible
+            let can_cross_batch = (2..=4).contains(&chunk.len()) && use_spec && mtp.is_some() && {
                 chunk.iter().all(|&sidx| {
                     let (pos, sl_max) = if current_slot == sidx {
                         (engine.slot.pos, engine.slot.max_seq)

@@ -170,6 +170,8 @@ pub struct MtpHip {
     pub d_tok_out: UnifiedBuf<i32>,     // [1]
 
     pub step_graph: Option<HipGraphExec>,
+    pub draft1_graph: Option<HipGraphExec>,
+    pub draft1_graph_full: Option<HipGraphExec>,
     pub draft3_graph: Option<HipGraphExec>,
     pub draft3_graph_full: Option<HipGraphExec>,
     pub draft4_graph: Option<HipGraphExec>,
@@ -320,6 +322,8 @@ impl MtpHip {
             d_pos: UnifiedBuf::alloc(1),
             d_tok_out: UnifiedBuf::alloc(1),
             step_graph: None,
+            draft1_graph: None,
+            draft1_graph_full: None,
             draft3_graph: None,
             draft3_graph_full: None,
             draft4_graph: None,
@@ -917,6 +921,44 @@ impl MtpHip {
     }
 
     /// Run 3 chained official MTP steps (pos = start_pos - 1 .. start_pos + 1) using HipGraphExec.
+    /// Run 1 official MTP step (pos = start_pos - 1) using HipGraphExec for 8-slot M=16 (2 tok/slot) batching.
+    pub unsafe fn draft_1(&mut self, engine: &Qwen4HipEngine, _fk: &FastKernels, cur_tok: u32, start_pos: usize) -> u32 {
+        self.ensure_g3_lm_head(engine);
+        let pos_mtp = start_pos.saturating_sub(1);
+        self.d_tok_out.as_mut_slice()[0] = cur_tok as i32;
+        self.d_pos.as_mut_slice()[0] = pos_mtp as i32;
+        let use_short = self.use_shortlist || std::env::var("DRAFT_VOCAB").is_ok();
+        let need_cap = if use_short { self.draft1_graph.is_none() } else { self.draft1_graph_full.is_none() };
+        if need_cap {
+            engine.stream.begin_capture();
+            let mut pemb_tbl = engine.embed_bf16 as *mut c_void;
+            let mut ptok = self.d_tok_out.as_ptr();
+            let mut pemb = self.d_embed.as_ptr();
+            let mut ppos = self.d_pos.as_ptr();
+            let mut phist = self.d_out_hist.as_ptr();
+            let mut si: c_int = 0;
+            let mut a_em: [*mut c_void; 6] = [
+                (&mut pemb_tbl as *mut *mut c_void) as *mut c_void,
+                (&mut ptok as *mut *mut c_void) as *mut c_void,
+                (&mut pemb as *mut *mut c_void) as *mut c_void,
+                (&mut ppos as *mut *mut c_void) as *mut c_void,
+                (&mut phist as *mut *mut c_void) as *mut c_void,
+                (&mut si as *mut c_int) as *mut c_void,
+            ];
+            self.mtp_embed_step.launch((8, 1, 1), (256, 1, 1), 0, &engine.stream, &mut a_em);
+            self.record_step_body(engine);
+            let g = engine.stream.end_capture();
+            if use_short { self.draft1_graph = Some(g); } else { self.draft1_graph_full = Some(g); }
+        }
+        if use_short {
+            self.draft1_graph.as_ref().unwrap().launch(&engine.stream);
+        } else {
+            self.draft1_graph_full.as_ref().unwrap().launch(&engine.stream);
+        }
+        engine.stream.sync();
+        self.d_tok_out.as_slice()[0] as u32
+    }
+
     pub unsafe fn draft_3(&mut self, engine: &Qwen4HipEngine, _fk: &FastKernels, cur_tok: u32, start_pos: usize) -> [u32; 3] {
         self.ensure_g3_lm_head(engine);
         let pos_mtp = start_pos.saturating_sub(1);

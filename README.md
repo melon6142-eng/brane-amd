@@ -123,41 +123,41 @@ qwen4_hip --q4h <model.q4h>
 | `HIP_ARCH` | `gfx1151` | Target AMDGPU architecture passed to `clang++` in `build_hip_gfx1151.sh`. |
 | `HIP_CLANG` | auto-detected | Explicit path to ROCm `clang++` binary. |
 
-## 6. Verified Benchmarks (Strix Halo `gfx1151`, 40 CUs, Clock `high`, Wave-4 + 3-Gear `M4/M8/M16`)
+## 6. Verified Benchmarks (Strix Halo `gfx1151`, 40 CUs, Clock `high`, Wave-5: Fused BF16 HC Prefill + 8-Slot Single-Pass `M=16`)
 
-Measured live on AMD Ryzen AI Max+ 395 / Radeon 8060S (`gfx1151`, 128 GB unified LPDDR5X, `--slots 8 --max-seq 131072` elastic KV) with `/dev/shm/qwen4-g34mix.q4h` (`15.56 GiB`) + official 1-layer MTP (`DRAFT_VOCAB=49152`) + 3-Gear Dynamic N-gram (`M=4 ↔ M=8 ↔ M=16`, 100% lossless full-248K target verification), Grouped BF16 WMMA MoE, 128K Online-Softmax WMMA QSA, and `hipBLASLt` Layer 1 PLE:
+Measured live on AMD Ryzen AI Max+ 395 / Radeon 8060S (`gfx1151`, 128 GB unified LPDDR5X, `--slots 8 --max-seq 131072` elastic KV) with `/dev/shm/qwen4-g34mix.q4h` (`15.56 GiB`) + official 1-layer MTP (`DRAFT_VOCAB=49152`) + 3-Gear Dynamic N-gram (`M=4 ↔ M=8 ↔ M=16`, 100% lossless full-248K target verification), **8-Slot Single-Weight-Pass `M=16` (`2 tok/slot`) Batched Decode**, **Fused BF16 HyperConnections + Weight-Side FWHT-256 Prefill**, Grouped BF16 WMMA MoE, 128K Online-Softmax WMMA QSA, and `hipBLASLt` Layer 1 PLE:
 
 ### Single-Stream Decode (`C=1`, 512 tokens; Korean 192 tokens)
 
 | Workload | Prompt TTFT | Pure Decode | End-to-End |
 |---|---:|---:|---:|
-| Edit (Code, 3-Gear `M4/M8/M16`) | `0.588 s` | **197.95 tok/s** (`219.8` burst) | **161.55 tok/s** |
-| C Doubly Linked List | `0.143 s` | **173.95 tok/s** | **166.21 tok/s** |
-| Structured JSON (16-item HTTP Schema) | `0.143 s` | **147.93 tok/s** | **142.33 tok/s** |
-| Rust Lock-Free Ring Buffer + LRU | `0.126 s` | **141.49 tok/s** | **136.98 tok/s** |
-| English Technical Prose | `0.124 s` | **95.05 tok/s** | **93.09 tok/s** |
-| Korean Technical Explanation | `0.146 s` | **74.69 tok/s** | **71.03 tok/s** |
+| Edit (Code, 3-Gear `M4/M8/M16`) | `0.510 s` | **197.70 tok/s** | **165.43 tok/s** |
+| C Doubly Linked List | `0.138 s` | **166.59 tok/s** | **159.71 tok/s** |
+| Structured JSON (16-item HTTP Schema) | `0.139 s` | **143.37 tok/s** | **138.27 tok/s** |
+| Rust Lock-Free Ring Buffer + LRU | `0.122 s` | **131.68 tok/s** | **127.90 tok/s** |
+| English Technical Prose | `0.120 s` | **111.01 tok/s** | **108.40 tok/s** |
+| Korean Technical Explanation | `0.141 s` | **77.80 tok/s** | **73.97 tok/s** |
 
-### Multi-Stream Cross-Slot Batched Decode (`C=4` & `C=8`, Distinct Salted Requests)
+### Multi-Stream Cross-Slot Batched Decode (`C=4` `4x4` & `C=8` `8x2` Single-Pass `M=16`, Distinct Salted Requests)
 
 | Concurrency & Workload | Max TTFT | Aggregate Pure Decode | Aggregate E2E | Per-Slot Avg |
 |---|---:|---:|---:|---:|
-| `Edit (Code)` `C=8` | `4.17 s` | **241.77 tok/s** | **146.40 tok/s** | `23.7 tok/s` |
-| `Edit (Code)` `C=4` | `2.35 s` | **208.97-229.97 tok/s** | **127.89-135.34 tok/s** | `46.7-47.2 tok/s` |
-| `C-Code` `C=8` | `1.26 s` | **221.45 tok/s** | **188.27 tok/s** | `26.4 tok/s` |
-| `C-Code` `C=4` | `0.63 s` | **218.15 tok/s** | **185.69 tok/s** | `53.1 tok/s` |
-| `JSON` `C=8` | `1.26 s` | **173.22-188.23 tok/s** | **152.41-163.90 tok/s** | `22.0-23.0 tok/s` |
-| `JSON` `C=4` | `0.63 s` | **169.37 tok/s** | **149.41 tok/s** | `43.2 tok/s` |
-| `Prose` `C=4` | `0.62 s` | **127.17 tok/s** | **115.86 tok/s** | `31.5 tok/s` |
-| `Prose` `C=8` | `1.24 s` | **123.50-136.95 tok/s** | **112.87-123.43 tok/s** | `15.6-18.2 tok/s` |
+| `C-Code` `C=4` | `0.61 s` | **217.58 tok/s** | **186.37 tok/s** | `53.3 tok/s` |
+| `Edit (Code)` `C=8` | `3.61 s` | **206.62 tok/s** | **138.37 tok/s** | `21.9 tok/s` |
+| `Edit (Code)` `C=4` | `2.03 s` | **203.45 tok/s** | **132.65 tok/s** | `46.9 tok/s` |
+| `C-Code` `C=8` | `1.22 s` | **203.25 tok/s** | **174.33 tok/s** | `25.8 tok/s` |
+| `JSON` `C=8` | `1.21 s` | **192.25 tok/s** (`197.02 sum`) | **166.12 tok/s** | `24.6 tok/s` |
+| `Prose` `C=8` | `1.20 s` | **179.89 tok/s** | **158.49 tok/s** | `21.8 tok/s` |
+| `JSON` `C=4` | `0.61 s` | **177.98 tok/s** | **156.81 tok/s** | `43.6 tok/s` |
+| `Prose` `C=4` | `0.60 s` | **116.01 tok/s** (`128.40 sum`) | **105.61 tok/s** | `32.1 tok/s` |
 
-### Prefill & GPU Prefix Snapshot Cache (Grouped BF16 WMMA MoE + 128K Online-Softmax WMMA QSA)
+### Prefill & GPU Prefix Snapshot Cache (Fused BF16 HC + Weight-Side FWHT-256 + Grouped BF16 WMMA MoE + WMMA QSA)
 
 | Context Length | Exact Tokens | Cold Prefill (TTFT) | Warm GPU Snapshot Replay (TTFT) |
 |---|---:|---:|---:|
-| `~4K` Context | `4,086` | **1,614.3 tok/s** (`2.531 s`) | **57,546.8 tok/s** (`0.0710 s`, bit-exact) |
-| `~16K` Context | `15,965` | **1,490.6 tok/s** (`10.711 s`) | **190,053.2 tok/s** (`0.0840 s`, bit-exact) |
-| `~32K` Context | `32,438` | **1,327.9 tok/s** (`24.428 s`) | — |
+| `~4K` Context | `4,088` | **1,883.9 tok/s** (`2.170 s`) | **58,833.2 tok/s** (`0.0695 s`, bit-exact) |
+| `~16K` Context | `15,962` | **1,715.9 tok/s** (`9.302 s`) | **197,763.6 tok/s** (`0.0807 s`, bit-exact) |
+| `~32K` Context | `32,437` | **1,504.0 tok/s** (`21.567 s`) | — |
 
 ### CLI Benchmark Command
 

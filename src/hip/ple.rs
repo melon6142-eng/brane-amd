@@ -352,7 +352,7 @@ impl PleLayer1 {
         }
     }
 
-    pub fn fill_ple_vecs_at(&mut self, row_offset: usize, prev2: [i64; 2], tokens: &[u32; 4]) {
+    pub fn fill_ple_vecs_at(&mut self, row_offset: usize, prev2: [i64; 2], tokens: &[u32]) {
         let mut p2 = prev2;
         let lut = &self.scale_lut;
         let ptrs = &self.shard_ptrs;
@@ -417,6 +417,7 @@ impl PleLayer1 {
         mut prev_inj: *mut c_void,
         m_pad: usize,
         n_slots: usize,
+        toks_per_slot: usize,
         conv_states: &[*mut c_void],
         snap_conv_states: &[*mut c_void],
     ) {
@@ -448,25 +449,25 @@ impl PleLayer1 {
             (&mut pnq as *mut *mut c_void) as *mut c_void, (&mut pnc as *mut *mut c_void) as *mut c_void,
             (&mut pgd as *mut *mut c_void) as *mut c_void, (&mut pnm as *mut *mut c_void) as *mut c_void,
         ];
-        self.pk.ple_gate.launch((4, (n_slots * 4) as u32, 1), (256, 1, 1), 0, s, &mut a_g);
+        self.pk.ple_gate.launch((4, (n_slots * toks_per_slot) as u32, 1), (256, 1, 1), 0, s, &mut a_g);
 
         for b in 0..n_slots {
             s.memcpy_d2d_async(snap_conv_states[b], conv_states[b], HC_DIM * 9 * 4);
-            let row_off = b * 4;
+            let row_off = b * toks_per_slot;
             let mut pnm_b = (self.ple_normed.as_ptr() as *mut f32).add(row_off * HC_DIM) as *mut c_void;
             let mut pcw = self.conv_w.as_ptr();
             let mut pst = conv_states[b];
             let mut pcb_b = (self.ple_cb.as_ptr() as *mut f32).add(row_off * HC_DIM) as *mut c_void;
-            let mut m_four: c_int = 4;
+            let mut m_t: c_int = toks_per_slot as c_int;
             let mut a_c: [*mut c_void; 5] = [
                 (&mut pnm_b as *mut *mut c_void) as *mut c_void, (&mut pcw as *mut *mut c_void) as *mut c_void,
                 (&mut pst as *mut *mut c_void) as *mut c_void, (&mut pcb_b as *mut *mut c_void) as *mut c_void,
-                (&mut m_four as *mut c_int) as *mut c_void,
+                (&mut m_t as *mut c_int) as *mut c_void,
             ];
             self.pk.ple_conv_seq.launch((32, 1, 1), (256, 1, 1), 0, s, &mut a_c);
         }
 
-        let n_active_elems = n_slots * 4 * HC_DIM;
+        let n_active_elems = n_slots * toks_per_slot * HC_DIM;
         let mut n_tot = n_active_elems as c_int;
         let mut pcb = self.ple_cb.as_ptr();
         let mut a_a: [*mut c_void; 4] = [

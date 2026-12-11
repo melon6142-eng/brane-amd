@@ -162,6 +162,10 @@ pub struct FastKernels {
     pub qsa_online_softmax_tile: HipFunction,
     pub qsa_online_acc_o: HipFunction,
     pub qsa_online_finalize: HipFunction,
+    pub hc_combine_norm_bf16_inj_fp8: HipFunction,
+    pub hc_combine_norm_bf16_inj_bf16: HipFunction,
+    pub hc_inj_reduce_m: HipFunction,
+    pub hc_up_mix_bf16: HipFunction,
 }
 
 impl FastKernels {
@@ -315,6 +319,10 @@ impl FastKernels {
             qsa_online_softmax_tile: m.get_fn("qsa_online_softmax_tile_bf16"),
             qsa_online_acc_o: m.get_fn("qsa_online_acc_o_f32"),
             qsa_online_finalize: m.get_fn("qsa_online_finalize_bf16"),
+            hc_combine_norm_bf16_inj_fp8: m.get_fn("hc_combine_norm_bf16_inj_fp8"),
+            hc_combine_norm_bf16_inj_bf16: m.get_fn("hc_combine_norm_bf16_inj_bf16"),
+            hc_inj_reduce_m: m.get_fn("hc_inj_reduce_m"),
+            hc_up_mix_bf16: m.get_fn("hc_up_mix_bf16"),
         }
     }
 }
@@ -414,15 +422,16 @@ pub struct FastWorkspace {
     pub uniq_slots16_lo: GpuBuf<u64>,
     pub uniq_slots16_hi: GpuBuf<u64>,
     pub batch_d_pos: UnifiedBuf<i32>,
-    pub batch_ple_snap: [GpuBuf<f32>; 4],
-    pub batch_snap_conv: Vec<[GpuBuf<f32>; 4]>,
-    pub batch_snap_temp: Vec<[GpuBuf<u16>; 4]>,
+    pub batch_ple_snap: [GpuBuf<f32>; 8],
+    pub batch_snap_conv: Vec<[GpuBuf<f32>; 8]>,
+    pub batch_snap_temp: Vec<[GpuBuf<u16>; 8]>,
     pub batch_src_conv: UnifiedBuf<u64>,
     pub batch_dst_conv: UnifiedBuf<u64>,
     pub batch_src_temp: UnifiedBuf<u64>,
     pub batch_dst_temp: UnifiedBuf<u64>,
     pub batch_m8_graphs: Vec<([usize; 5], HipGraphExec)>,
     pub batch_m16_graphs: Vec<([usize; 5], HipGraphExec)>,
+    pub batch_m2_graphs: Vec<([usize; 9], HipGraphExec)>,
 }
 
 impl FastWorkspace {
@@ -448,18 +457,8 @@ impl FastWorkspace {
             snap_gdn_conv.push(GpuBuf::<f32>::alloc(8192 * 3));
             snap_gdn_temporal.push(GpuBuf::<u16>::alloc(32 * 128 * 128));
             saved_qkvzab_m4.push(GpuBuf::<f32>::alloc(16 * 12352));
-            batch_snap_conv.push([
-                GpuBuf::<f32>::alloc(8192 * 3),
-                GpuBuf::<f32>::alloc(8192 * 3),
-                GpuBuf::<f32>::alloc(8192 * 3),
-                GpuBuf::<f32>::alloc(8192 * 3),
-            ]);
-            batch_snap_temp.push([
-                GpuBuf::<u16>::alloc(32 * 128 * 128),
-                GpuBuf::<u16>::alloc(32 * 128 * 128),
-                GpuBuf::<u16>::alloc(32 * 128 * 128),
-                GpuBuf::<u16>::alloc(32 * 128 * 128),
-            ]);
+            batch_snap_conv.push(std::array::from_fn(|_| GpuBuf::<f32>::alloc(8192 * 3)));
+            batch_snap_temp.push(std::array::from_fn(|_| GpuBuf::<u16>::alloc(32 * 128 * 128)));
         }
         Self {
             fk: FastKernels::load(module),
@@ -552,21 +551,17 @@ impl FastWorkspace {
             uniq_eids16: GpuBuf::<i32>::alloc(128),
             uniq_slots16_lo: GpuBuf::<u64>::alloc(128),
             uniq_slots16_hi: GpuBuf::<u64>::alloc(128),
-            batch_d_pos: UnifiedBuf::<i32>::alloc(4),
-            batch_ple_snap: [
-                GpuBuf::<f32>::alloc(HC_DIM * 9),
-                GpuBuf::<f32>::alloc(HC_DIM * 9),
-                GpuBuf::<f32>::alloc(HC_DIM * 9),
-                GpuBuf::<f32>::alloc(HC_DIM * 9),
-            ],
+            batch_d_pos: UnifiedBuf::<i32>::alloc(8),
+            batch_ple_snap: std::array::from_fn(|_| GpuBuf::<f32>::alloc(HC_DIM * 9)),
             batch_snap_conv,
             batch_snap_temp,
-            batch_src_conv: UnifiedBuf::<u64>::alloc(120),
-            batch_dst_conv: UnifiedBuf::<u64>::alloc(120),
-            batch_src_temp: UnifiedBuf::<u64>::alloc(120),
-            batch_dst_temp: UnifiedBuf::<u64>::alloc(120),
-            batch_m8_graphs: Vec::with_capacity(4),
-            batch_m16_graphs: Vec::with_capacity(4),
+            batch_src_conv: UnifiedBuf::<u64>::alloc(240),
+            batch_dst_conv: UnifiedBuf::<u64>::alloc(240),
+            batch_src_temp: UnifiedBuf::<u64>::alloc(240),
+            batch_dst_temp: UnifiedBuf::<u64>::alloc(240),
+            batch_m8_graphs: Vec::with_capacity(8),
+            batch_m16_graphs: Vec::with_capacity(8),
+            batch_m2_graphs: Vec::with_capacity(8),
         }
     }
 }
@@ -3920,7 +3915,160 @@ pub unsafe fn prefill_tokens_range_all(
     0
 }
 
+unsafe fn dequant_weight_bf16(ws: &mut FastWorkspace, s: &HipStream, w: MatWeight, n: usize, k: usize) -> *mut c_void {
+    match w {
+        MatWeight::Bf16(p) => p,
+        MatWeight::Nvfp4 { mut packed, mut scales, mut ts } => {
+            let mut dst = ws.w_bf16.as_ptr();
+            let mut ni = n as c_int;
+            let mut ki = k as c_int;
+            let mut args: [*mut c_void; 6] = [
+                (&mut packed as *mut *mut c_void) as *mut c_void,
+                (&mut scales as *mut *mut c_void) as *mut c_void,
+                (&mut ts as *mut f32) as *mut c_void,
+                (&mut dst as *mut *mut c_void) as *mut c_void,
+                (&mut ni as *mut c_int) as *mut c_void,
+                (&mut ki as *mut c_int) as *mut c_void,
+            ];
+            let blocks = ((n * k + 2047) / 2048) as u32;
+            ws.fk.nvfp4_dequant_bf16.launch((blocks, 1, 1), (128, 1, 1), 0, s, &mut args);
+            ws.w_bf16.as_ptr()
+        }
+        MatWeight::Fp8 { mut w, mut scales } => {
+            let mut pout = ws.w_bf16.as_ptr();
+            let mut ni = n as c_int;
+            let mut ki = k as c_int;
+            let mut args: [*mut c_void; 5] = [
+                (&mut w as *mut *mut c_void) as *mut c_void,
+                (&mut scales as *mut *mut c_void) as *mut c_void,
+                (&mut pout as *mut *mut c_void) as *mut c_void,
+                (&mut ni as *mut c_int) as *mut c_void,
+                (&mut ki as *mut c_int) as *mut c_void,
+            ];
+            let blocks = ((n * k + 255) / 256) as u32;
+            ws.fk.dequant_fp8_to_bf16.launch((blocks, 1, 1), (256, 1, 1), 0, s, &mut args);
+            ws.w_bf16.as_ptr()
+        }
+        MatWeight::G4 { mut w, mut scales } => {
+            let mut pout = ws.w_bf16.as_ptr();
+            let mut ni = n as c_int;
+            let mut ki = k as c_int;
+            let mut args: [*mut c_void; 5] = [
+                (&mut w as *mut *mut c_void) as *mut c_void,
+                (&mut scales as *mut *mut c_void) as *mut c_void,
+                (&mut pout as *mut *mut c_void) as *mut c_void,
+                (&mut ni as *mut c_int) as *mut c_void,
+                (&mut ki as *mut c_int) as *mut c_void,
+            ];
+            let blocks = (((n * k) / 2 + 255) / 256) as u32;
+            ws.fk.dequant_g4_to_bf16.launch((blocks, 1, 1), (256, 1, 1), 0, s, &mut args);
+            ws.w_bf16.as_ptr()
+        }
+    }
+}
+
 unsafe fn run_hc_blaslt(engine: &Qwen4HipEngine, ws: &mut FastWorkspace, hc: &HcWeights, c: usize, mut has_prev: c_int) {
+    if ws.blaslt.is_some()
+        && matches!(hc.inject, MatWeight::Fp8 { .. } | MatWeight::Bf16(_))
+    {
+        let mut php = ws.h_stream.as_ptr();
+        let mut pbo = ws.block_out.as_ptr();
+        let mut ppi = ws.inj.as_ptr();
+        let mut pnw = hc.norm;
+        let mut pxb = ws.a_bf16.as_ptr();
+        let mut pip = ws.hc_gate.as_ptr(); // scratch for inj_part[c, 4, 4]
+        match hc.inject {
+            MatWeight::Fp8 { mut w, mut scales } => {
+                let mut a_hc: [*mut c_void; 10] = [
+                    (&mut php as *mut *mut c_void) as *mut c_void,
+                    (&mut pbo as *mut *mut c_void) as *mut c_void,
+                    (&mut ppi as *mut *mut c_void) as *mut c_void,
+                    (&mut pnw as *mut *mut c_void) as *mut c_void,
+                    (&mut w as *mut *mut c_void) as *mut c_void,
+                    (&mut scales as *mut *mut c_void) as *mut c_void,
+                    (&mut php as *mut *mut c_void) as *mut c_void,
+                    (&mut pxb as *mut *mut c_void) as *mut c_void,
+                    (&mut pip as *mut *mut c_void) as *mut c_void,
+                    (&mut has_prev as *mut c_int) as *mut c_void,
+                ];
+                ws.fk.hc_combine_norm_bf16_inj_fp8.launch(((4 * c) as u32, 1, 1), (256, 1, 1), 0, &engine.stream, &mut a_hc);
+            }
+            MatWeight::Bf16(mut w) => {
+                let mut a_hc: [*mut c_void; 9] = [
+                    (&mut php as *mut *mut c_void) as *mut c_void,
+                    (&mut pbo as *mut *mut c_void) as *mut c_void,
+                    (&mut ppi as *mut *mut c_void) as *mut c_void,
+                    (&mut pnw as *mut *mut c_void) as *mut c_void,
+                    (&mut w as *mut *mut c_void) as *mut c_void,
+                    (&mut php as *mut *mut c_void) as *mut c_void,
+                    (&mut pxb as *mut *mut c_void) as *mut c_void,
+                    (&mut pip as *mut *mut c_void) as *mut c_void,
+                    (&mut has_prev as *mut c_int) as *mut c_void,
+                ];
+                ws.fk.hc_combine_norm_bf16_inj_bf16.launch(((4 * c) as u32, 1, 1), (256, 1, 1), 0, &engine.stream, &mut a_hc);
+            }
+            _ => unreachable!(),
+        }
+        let mut c_i = c as c_int;
+        let mut a_ir: [*mut c_void; 3] = [
+            (&mut pip as *mut *mut c_void) as *mut c_void,
+            (&mut ppi as *mut *mut c_void) as *mut c_void,
+            (&mut c_i as *mut c_int) as *mut c_void,
+        ];
+        ws.fk.hc_inj_reduce_m.launch((((c * 4 + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, &engine.stream, &mut a_ir);
+
+        let mut w_dn = dequant_weight_bf16(ws, &engine.stream, hc.down, HC_RANK, HC_DIM);
+        if matches!(hc.down, MatWeight::G4 { .. }) {
+            // Un-rotate the tiny [256, 8192] weight (4 MB) instead of the huge [c, 8192] activation (67 MB)!
+            let mut nblk = (HC_RANK * (HC_DIM / 256)) as c_int;
+            let mut aw: [*mut c_void; 2] = [
+                (&mut w_dn as *mut *mut c_void) as *mut c_void,
+                (&mut nblk as *mut c_int) as *mut c_void,
+            ];
+            ws.fk.fwht256_bf16_inplace.launch((nblk as u32, 1, 1), (32, 1, 1), 0, &engine.stream, &mut aw);
+        }
+        ws.blaslt
+            .as_mut()
+            .unwrap()
+            .gemm_bf16_nt(ws.a_bf16.as_ptr(), w_dn, ws.c_bf16.as_ptr(), c, HC_RANK, HC_DIM, engine.stream.raw())
+            .expect("hipblasLtMatmul hc.down failed");
+        launch_bf16_to_f32(&ws.fk, &engine.stream, ws.c_bf16.as_ptr(), ws.hc_lowrank.as_ptr(), c * HC_RANK);
+
+        let mut plr = ws.hc_lowrank.as_ptr();
+        let mut a_ls: [*mut c_void; 1] = [(&mut plr as *mut *mut c_void) as *mut c_void];
+        ws.fk.hc_lowrank_silu_m.launch((c as u32, 1, 1), (256, 1, 1), 0, &engine.stream, &mut a_ls);
+        if matches!(hc.up, MatWeight::G4 { .. }) {
+            let mut nblk = (c * (HC_RANK / 256)) as c_int;
+            let mut px = ws.hc_lowrank.as_ptr();
+            let mut pxb2 = ws.moe_inter_bf16.as_ptr();
+            let mut ah: [*mut c_void; 3] = [
+                (&mut px as *mut *mut c_void) as *mut c_void,
+                (&mut pxb2 as *mut *mut c_void) as *mut c_void,
+                (&mut nblk as *mut c_int) as *mut c_void,
+            ];
+            ws.fk.fwht256_f32_to_bf16.launch((nblk as u32, 1, 1), (32, 1, 1), 0, &engine.stream, &mut ah);
+        } else {
+            launch_f32_to_bf16(&ws.fk, &engine.stream, ws.hc_lowrank.as_ptr(), ws.moe_inter_bf16.as_ptr(), c * HC_RANK);
+        }
+
+        let w_up = dequant_weight_bf16(ws, &engine.stream, hc.up, HC_DIM, HC_RANK);
+        ws.blaslt
+            .as_mut()
+            .unwrap()
+            .gemm_bf16_nt(ws.moe_inter_bf16.as_ptr(), w_up, ws.c_bf16.as_ptr(), c, HC_DIM, HC_RANK, engine.stream.raw())
+            .expect("hipblasLtMatmul hc.up failed");
+
+        let mut pgb = ws.c_bf16.as_ptr();
+        let mut py = ws.block_in.as_ptr();
+        let mut a_um: [*mut c_void; 3] = [
+            (&mut pgb as *mut *mut c_void) as *mut c_void,
+            (&mut pxb as *mut *mut c_void) as *mut c_void,
+            (&mut py as *mut *mut c_void) as *mut c_void,
+        ];
+        ws.fk.hc_up_mix_bf16.launch((2, c as u32, 1), (256, 1, 1), 0, &engine.stream, &mut a_um);
+        return;
+    }
+
     let mut php = ws.h_stream.as_ptr();
     let mut pbo = ws.block_out.as_ptr();
     let mut ppi = ws.inj.as_ptr();
@@ -4790,13 +4938,13 @@ pub unsafe fn step_slots_batched_m4(
     let prof_batch = std::env::var("BRANE_PROF_BATCH").is_ok();
     let t_g0 = if prof_batch { Some(std::time::Instant::now()) } else { None };
     if std::env::var("BRANE_NOGRAPH").is_ok() {
-        enqueue_batched_m4_body(engine, ws, slots, m_pad);
+        enqueue_batched_m4_body(engine, ws, slots, m_pad, 4);
     } else if m_pad == 8 {
         let pos = if let Some(idx) = ws.batch_m8_graphs.iter().position(|(k, _)| *k == gkey) {
             idx
         } else {
             engine.stream.begin_capture();
-            enqueue_batched_m4_body(engine, ws, slots, m_pad);
+            enqueue_batched_m4_body(engine, ws, slots, m_pad, 4);
             let g = engine.stream.end_capture();
             if ws.batch_m8_graphs.len() >= 8 {
                 ws.batch_m8_graphs.remove(0);
@@ -4810,7 +4958,7 @@ pub unsafe fn step_slots_batched_m4(
             idx
         } else {
             engine.stream.begin_capture();
-            enqueue_batched_m4_body(engine, ws, slots, m_pad);
+            enqueue_batched_m4_body(engine, ws, slots, m_pad, 4);
             let g = engine.stream.end_capture();
             if ws.batch_m16_graphs.len() >= 8 {
                 ws.batch_m16_graphs.remove(0);
@@ -4939,11 +5087,172 @@ pub unsafe fn step_slots_batched_m4(
     outcomes
 }
 
+/// Executes 5..=8 concurrent active slots (each 2 speculative candidate tokens: [cur, draft_1]) in ONE M=16 weight pass!
+/// Cuts C=8 memory traffic in HALF vs two 4-slot M=16 passes, and cuts MTP drafting 3x (draft_1 vs draft_3).
+/// Leaves `ws.h_stream[(b * 2 + k) * HC_DIM]` populated with post-layer-39 combined multi-stream hidden states.
+pub unsafe fn step_slots_batched_m2(
+    engine: &mut Qwen4HipEngine,
+    ws: &mut FastWorkspace,
+    slots: &mut [BatchedSlotInput<'_>],
+) -> Vec<BatchedSlotOutcome> {
+    let n_slots = slots.len();
+    assert!((5..=8).contains(&n_slots));
+    let m_pad = 16usize;
+
+    let mut gkey = [0usize; 9];
+    gkey[0] = n_slots;
+    for b in 0..n_slots {
+        gkey[b + 1] = slots[b].slot.gdn_conv[0].as_ptr() as usize;
+        ws.batch_d_pos.as_mut_slice()[b] = slots[b].slot.pos as i32;
+        if let Some(ple) = engine.ple.as_mut() {
+            ple.fill_ple_vecs_at(b * 2, *slots[b].ple_prev2, &slots[b].cand[..2]);
+        }
+        let tids = ws.pf_tok_ids.as_mut_slice();
+        tids[b * 2] = slots[b].cand[0];
+        tids[b * 2 + 1] = slots[b].cand[1];
+        for g in 0..30 {
+            let idx = b * 30 + g;
+            ws.batch_src_conv.as_mut_slice()[idx] = slots[b].slot.gdn_conv[g].as_ptr() as u64;
+            ws.batch_dst_conv.as_mut_slice()[idx] = ws.batch_snap_conv[g][b].as_ptr() as u64;
+            ws.batch_src_temp.as_mut_slice()[idx] = slots[b].slot.gdn_temporal[g].as_ptr() as u64;
+            ws.batch_dst_temp.as_mut_slice()[idx] = ws.batch_snap_temp[g][b].as_ptr() as u64;
+        }
+    }
+    if n_slots * 2 < m_pad {
+        let tids = ws.pf_tok_ids.as_mut_slice();
+        let t0 = tids[0];
+        for m in (n_slots * 2)..m_pad {
+            tids[m] = t0;
+        }
+        if let Some(ple) = engine.ple.as_mut() {
+            let pv = ple.ple_vec.as_mut_slice();
+            for m in (n_slots * 2)..m_pad {
+                for i in 0..HIDDEN {
+                    pv[m * HIDDEN + i] = pv[i];
+                }
+            }
+        }
+    }
+
+    if std::env::var("BRANE_NOGRAPH").is_ok() {
+        enqueue_batched_m4_body(engine, ws, slots, m_pad, 2);
+    } else {
+        let pos = if let Some(idx) = ws.batch_m2_graphs.iter().position(|(k, _)| *k == gkey) {
+            idx
+        } else {
+            engine.stream.begin_capture();
+            enqueue_batched_m4_body(engine, ws, slots, m_pad, 2);
+            let g = engine.stream.end_capture();
+            if ws.batch_m2_graphs.len() >= 8 {
+                ws.batch_m2_graphs.remove(0);
+            }
+            ws.batch_m2_graphs.push((gkey, g));
+            ws.batch_m2_graphs.len() - 1
+        };
+        ws.batch_m2_graphs[pos].1.launch(&engine.stream);
+    }
+    engine.stream.sync();
+
+    let out_slice = ws.out_toks_m4.as_slice();
+    let mut outcomes = Vec::with_capacity(n_slots);
+    let mut dirty_slots: Vec<usize> = Vec::with_capacity(n_slots);
+    let mut n_dirty = 0usize;
+    for b in 0..n_slots {
+        let row_off = b * 2;
+        let start_pos = slots[b].slot.pos;
+        let v0 = out_slice[row_off] as u32;
+        let v1 = out_slice[row_off + 1] as u32;
+        let cand = slots[b].cand;
+        let (n_acc, next_tok) = if v0 == cand[1] { (2usize, v1) } else { (1usize, v0) };
+        if n_acc < 2 {
+            let ptr_off = n_dirty * 30;
+            for g in 0..30 {
+                ws.batch_src_conv.as_mut_slice()[ptr_off + g] = ws.batch_snap_conv[g][b].as_ptr() as u64;
+                ws.batch_dst_conv.as_mut_slice()[ptr_off + g] = slots[b].slot.gdn_conv[g].as_ptr() as u64;
+                ws.batch_src_temp.as_mut_slice()[ptr_off + g] = ws.batch_snap_temp[g][b].as_ptr() as u64;
+                ws.batch_dst_temp.as_mut_slice()[ptr_off + g] = slots[b].slot.gdn_temporal[g].as_ptr() as u64;
+            }
+            dirty_slots.push(b);
+            n_dirty += 1;
+        }
+        if let (Some(ple), Some(cs)) = (engine.ple.as_ref(), slots[b].ple_conv.as_deref_mut()) {
+            ple.rollback_and_replay_slot(
+                &engine.stream,
+                row_off,
+                cs.as_ptr(),
+                ws.batch_ple_snap[b].as_ptr(),
+                slots[b].ple_prev2,
+                n_acc,
+                &cand,
+            );
+        }
+        slots[b].slot.pos = start_pos + n_acc;
+        outcomes.push(BatchedSlotOutcome {
+            start_pos,
+            n_acc,
+            next_tok,
+            verify: [v0, v1, 0, 0],
+        });
+    }
+
+    if n_dirty > 0 {
+        let mut pcs = ws.batch_src_conv.as_ptr();
+        let mut pcd = ws.batch_dst_conv.as_ptr();
+        let mut pts = ws.batch_src_temp.as_ptr();
+        let mut ptd = ws.batch_dst_temp.as_ptr();
+        let mut a_sn: [*mut c_void; 4] = [
+            (&mut pcs as *mut *mut c_void) as *mut c_void,
+            (&mut pcd as *mut *mut c_void) as *mut c_void,
+            (&mut pts as *mut *mut c_void) as *mut c_void,
+            (&mut ptd as *mut *mut c_void) as *mut c_void,
+        ];
+        ws.fk.snap_gdn_all.launch(((30 * n_dirty) as u32, 64, 1), (256, 1, 1), 0, &engine.stream, &mut a_sn);
+
+        let mut m_one: c_int = 1;
+        for &b in &dirty_slots {
+            let row_off = b * 2;
+            for layer in &engine.layers {
+                if let AttnWeights::Gdn { gdn_idx, w_conv, a_log, dt_bias, .. } = &layer.attn {
+                    let mut pqkv = (ws.saved_qkvzab_m4[*gdn_idx].as_ptr() as *mut f32).add(row_off * 12352) as *mut c_void;
+                    let mut pwc = *w_conv;
+                    let mut pcs_l = slots[b].slot.gdn_conv[*gdn_idx].as_ptr();
+                    let mut pqn = (ws.qn.as_ptr() as *mut f32).add(row_off * 2048) as *mut c_void;
+                    let mut pkn = (ws.kn.as_ptr() as *mut f32).add(row_off * 2048) as *mut c_void;
+                    let mut pvv = (ws.vv.as_ptr() as *mut f32).add(row_off * 4096) as *mut c_void;
+                    let mut a_conv: [*mut c_void; 7] = [
+                        (&mut pqkv as *mut *mut c_void) as *mut c_void, (&mut pwc as *mut *mut c_void) as *mut c_void,
+                        (&mut pcs_l as *mut *mut c_void) as *mut c_void, (&mut pqn as *mut *mut c_void) as *mut c_void,
+                        (&mut pkn as *mut *mut c_void) as *mut c_void, (&mut pvv as *mut *mut c_void) as *mut c_void,
+                        (&mut m_one as *mut c_int) as *mut c_void,
+                    ];
+                    ws.fk.gdn_conv_qk_strided.launch((64, 1, 1), (32, 1, 1), 0, &engine.stream, &mut a_conv);
+
+                    let mut pal = *a_log;
+                    let mut pdt = *dt_bias;
+                    let mut ptem = slots[b].slot.gdn_temporal[*gdn_idx].as_ptr();
+                    let mut pco = (ws.gdn_core.as_ptr() as *mut f32).add(row_off * 4096) as *mut c_void;
+                    let mut a_tem: [*mut c_void; 9] = [
+                        (&mut pqn as *mut *mut c_void) as *mut c_void, (&mut pkn as *mut *mut c_void) as *mut c_void,
+                        (&mut pvv as *mut *mut c_void) as *mut c_void, (&mut pqkv as *mut *mut c_void) as *mut c_void,
+                        (&mut pal as *mut *mut c_void) as *mut c_void, (&mut pdt as *mut *mut c_void) as *mut c_void,
+                        (&mut ptem as *mut *mut c_void) as *mut c_void, (&mut pco as *mut *mut c_void) as *mut c_void,
+                        (&mut m_one as *mut c_int) as *mut c_void,
+                    ];
+                    ws.fk.gdn_temporal_fast_lds_m4.launch((32, 4, 1), (256, 1, 1), 0, &engine.stream, &mut a_tem);
+                }
+            }
+        }
+    }
+    engine.stream.sync();
+    outcomes
+}
+
 unsafe fn enqueue_batched_m4_body(
     engine: &Qwen4HipEngine,
     ws: &FastWorkspace,
     slots: &mut [BatchedSlotInput<'_>],
     m_pad: usize,
+    toks_per_slot: usize,
 ) {
     let n_slots = slots.len();
     {
@@ -4979,13 +5288,12 @@ unsafe fn enqueue_batched_m4_body(
         ws.fk.snap_gdn_all.launch(((30 * n_slots) as u32, 64, 1), (256, 1, 1), 0, &engine.stream, &mut a_sn);
     }
 
-    // Zero tail padding in gdn_core & qsa_attn when n_slots == 3 so padding rows stay finite
-    if n_slots * 4 < m_pad {
-        let pad_rows = m_pad - n_slots * 4;
-        let gdn_tail = (ws.gdn_core.as_ptr() as *mut f32).add(n_slots * 4 * 4096) as *mut c_void;
-        let qsa_tail = (ws.qsa_attn.as_ptr() as *mut f32).add(n_slots * 4 * 4096) as *mut c_void;
-        let qkv_tail = (ws.saved_qkvzab_m4[0].as_ptr() as *mut f32).add(n_slots * 4 * 12352) as *mut c_void;
-        let _ = qkv_tail;
+    // Zero tail padding in gdn_core & qsa_attn when n_slots * toks_per_slot < m_pad so padding rows stay finite
+    if n_slots * toks_per_slot < m_pad {
+        let active_rows = n_slots * toks_per_slot;
+        let pad_rows = m_pad - active_rows;
+        let gdn_tail = (ws.gdn_core.as_ptr() as *mut f32).add(active_rows * 4096) as *mut c_void;
+        let qsa_tail = (ws.qsa_attn.as_ptr() as *mut f32).add(active_rows * 4096) as *mut c_void;
         let mut n_z: c_int = (pad_rows * 4096) as c_int;
         let mut pz1 = gdn_tail;
         let mut az1: [*mut c_void; 2] = [(&mut pz1 as *mut *mut c_void) as *mut c_void, (&mut n_z as *mut c_int) as *mut c_void];
@@ -4996,14 +5304,14 @@ unsafe fn enqueue_batched_m4_body(
     }
 
     let mut has_prev: c_int = 0;
-    let mut m_four: c_int = 4;
+    let mut m_t: c_int = toks_per_slot as c_int;
     let mut n_inter: c_int = MOE_INTER as c_int;
     let mut n_hidden: c_int = HIDDEN as c_int;
 
     for (lidx, layer) in engine.layers.iter().enumerate() {
         if lidx == 1 && engine.ple.is_some() {
-            let mut conv_ptrs: [*mut c_void; 4] = [std::ptr::null_mut(); 4];
-            let mut snap_ptrs: [*mut c_void; 4] = [std::ptr::null_mut(); 4];
+            let mut conv_ptrs: [*mut c_void; 8] = [std::ptr::null_mut(); 8];
+            let mut snap_ptrs: [*mut c_void; 8] = [std::ptr::null_mut(); 8];
             let mut all_have_ple = true;
             for b in 0..n_slots {
                 if let Some(cs) = slots[b].ple_conv.as_deref_mut() {
@@ -5023,6 +5331,7 @@ unsafe fn enqueue_batched_m4_body(
                     ws.inj.as_ptr(),
                     m_pad,
                     n_slots,
+                    toks_per_slot,
                     &conv_ptrs[..n_slots],
                     &snap_ptrs[..n_slots],
                 );
@@ -5043,7 +5352,7 @@ unsafe fn enqueue_batched_m4_body(
                 }
 
                 for b in 0..n_slots {
-                    let row_off = b * 4;
+                    let row_off = b * toks_per_slot;
                     let mut pqkv = (qkv_ptr as *mut f32).add(row_off * 12352) as *mut c_void;
                     let mut pwc = *w_conv;
                     let mut pcs_l = slots[b].slot.gdn_conv[*gdn_idx].as_ptr();
@@ -5054,7 +5363,7 @@ unsafe fn enqueue_batched_m4_body(
                         (&mut pqkv as *mut *mut c_void) as *mut c_void, (&mut pwc as *mut *mut c_void) as *mut c_void,
                         (&mut pcs_l as *mut *mut c_void) as *mut c_void, (&mut pqn as *mut *mut c_void) as *mut c_void,
                         (&mut pkn as *mut *mut c_void) as *mut c_void, (&mut pvv as *mut *mut c_void) as *mut c_void,
-                        (&mut m_four as *mut c_int) as *mut c_void,
+                        (&mut m_t as *mut c_int) as *mut c_void,
                     ];
                     ws.fk.gdn_conv_qk_strided.launch((64, 1, 1), (32, 1, 1), 0, &engine.stream, &mut a_conv);
 
@@ -5067,7 +5376,7 @@ unsafe fn enqueue_batched_m4_body(
                         (&mut pvv as *mut *mut c_void) as *mut c_void, (&mut pqkv as *mut *mut c_void) as *mut c_void,
                         (&mut pal as *mut *mut c_void) as *mut c_void, (&mut pdt as *mut *mut c_void) as *mut c_void,
                         (&mut ptem as *mut *mut c_void) as *mut c_void, (&mut pco as *mut *mut c_void) as *mut c_void,
-                        (&mut m_four as *mut c_int) as *mut c_void,
+                        (&mut m_t as *mut c_int) as *mut c_void,
                     ];
                     ws.fk.gdn_temporal_fast_lds_m4.launch((32, 4, 1), (256, 1, 1), 0, &engine.stream, &mut a_tem);
                 }
@@ -5153,7 +5462,7 @@ unsafe fn enqueue_batched_m4_body(
                 }
 
                 for b in 0..n_slots {
-                    let row_off = b * 4;
+                    let row_off = b * toks_per_slot;
                     let mut pqr = (ws.qsa_qg.as_ptr() as *mut f32).add(row_off * 8192) as *mut c_void;
                     let mut pkr = (ws.qsa_k.as_ptr() as *mut f32).add(row_off * 512) as *mut c_void;
                     let mut pvr = (ws.qsa_v.as_ptr() as *mut f32).add(row_off * 512) as *mut c_void;
@@ -5173,7 +5482,7 @@ unsafe fn enqueue_batched_m4_body(
                         (&mut pkc as *mut *mut c_void) as *mut c_void, (&mut pvc as *mut *mut c_void) as *mut c_void,
                         (&mut pdpos as *mut *mut c_void) as *mut c_void,
                     ];
-                    ws.fk.qsa_qk_norm_rope_kv_m_dyn.launch((18, 4, 1), (32, 1, 1), 0, &engine.stream, &mut a_rk);
+                    ws.fk.qsa_qk_norm_rope_kv_m_dyn.launch((18, toks_per_slot as u32, 1), (32, 1, 1), 0, &engine.stream, &mut a_rk);
 
                     let mut pao = (ws.qsa_attn.as_ptr() as *mut f32).add(row_off * 4096) as *mut c_void;
                     let mut a_qa: [*mut c_void; 6] = [
@@ -5181,7 +5490,7 @@ unsafe fn enqueue_batched_m4_body(
                         (&mut pkc as *mut *mut c_void) as *mut c_void, (&mut pvc as *mut *mut c_void) as *mut c_void,
                         (&mut pao as *mut *mut c_void) as *mut c_void, (&mut pdpos as *mut *mut c_void) as *mut c_void,
                     ];
-                    ws.fk.qsa_causal_attn_m_dyn.launch((16, 4, 1), (256, 1, 1), 0, &engine.stream, &mut a_qa);
+                    ws.fk.qsa_causal_attn_m_dyn.launch((16, toks_per_slot as u32, 1), (256, 1, 1), 0, &engine.stream, &mut a_qa);
                 }
 
                 if m_pad == 8 {
