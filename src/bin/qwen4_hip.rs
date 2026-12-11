@@ -501,6 +501,7 @@ struct ActiveSlot {
     oob_hits: usize,
     spec_rounds: usize,
     spec_accepted: usize,
+    ema_acc_rate: f32,
     ngram: NgramDrafter,
     ngram_cooldown: u8,
     ngram_gear: u8,
@@ -734,6 +735,7 @@ fn serve_http(
     let mut prefilling: Vec<Option<PrefillJob>> = (0..n_slots).map(|_| None).collect();
     let mut active: Vec<Option<ActiveSlot>> = (0..n_slots).map(|_| None).collect();
     let mut pf_rr = 0usize;
+    let mut high_acc_c8_mode = false;
     if n_slots > 1 {
         eprintln!(
             "[qwen4-hip] Allocated {n_slots} concurrent slots x {max_seq} max_seq + {} GPU prefix-cache rungs in {:.2}s",
@@ -1196,6 +1198,7 @@ fn serve_http(
                     oob_hits: 0,
                     spec_rounds: 0,
                     spec_accepted: 0,
+                    ema_acc_rate: 0.70,
                     ngram,
                     ngram_cooldown: 0,
                     ngram_gear: 0,
@@ -1249,7 +1252,47 @@ fn serve_http(
             continue;
         }
 
-        for chunk in active_indices.chunks(8) {
+        // Adaptive C=5..8 gear selector:
+        // - High-acceptance workloads (Edit/Code: >=50% active N-gram 3-tok hits OR mean EMA accept rate >= 0.87,
+        //   hysteresis down at < 0.82) -> split into chunks(4) for 2x(4x4) M=16 (~220-245 tok/s).
+        // - General workloads (Prose/JSON) -> single-pass chunks(8) 8x2 M=16 (~180-195 tok/s).
+        let mut prefer_m4_split = false;
+        if active_indices.len() >= 5 && use_spec && mtp.is_some() {
+            let mut ng3_hits = 0usize;
+            let mut ema_sum = 0.0f32;
+            let mut ema_cnt = 0usize;
+            for &sidx in &active_indices {
+                if let Some(req) = active[sidx].as_ref() {
+                    if req.ngram_cooldown == 0 && req.prefill_toks >= 192 {
+                        if let Some(prop) = req.ngram.propose(3) {
+                            if prop.matched_n >= 5 && prop.tokens.len() == 3 {
+                                ng3_hits += 1;
+                            }
+                        }
+                    }
+                    if req.spec_rounds >= 3 {
+                        ema_sum += req.ema_acc_rate;
+                        ema_cnt += 1;
+                    }
+                }
+            }
+            let mean_ema = if ema_cnt > 0 { ema_sum / ema_cnt as f32 } else { 0.0 };
+            if ng3_hits * 2 >= active_indices.len() {
+                high_acc_c8_mode = true;
+            } else if ema_cnt >= 3 {
+                if !high_acc_c8_mode && mean_ema >= 0.87 {
+                    high_acc_c8_mode = true;
+                } else if high_acc_c8_mode && mean_ema < 0.82 {
+                    high_acc_c8_mode = false;
+                }
+            }
+            prefer_m4_split = high_acc_c8_mode;
+        } else {
+            high_acc_c8_mode = false;
+        }
+        let chunk_cap = if prefer_m4_split { 4 } else { 8 };
+
+        for chunk in active_indices.chunks(chunk_cap) {
             // Check if 5..=8 slots can run single-weight-pass M=16 (2 tok/slot)
             let can_cross_batch_m2 = chunk.len() >= 5 && use_spec && mtp.is_some() && {
                 chunk.iter().all(|&sidx| {
@@ -1370,6 +1413,7 @@ fn serve_http(
                     let mut finished = false;
                     req.spec_rounds += 1;
                     req.spec_accepted += out.n_acc;
+                    req.ema_acc_rate = req.ema_acc_rate * 0.82 + ((out.n_acc - 1) as f32) * 0.18;
                     for k in 1..out.n_acc {
                         let t = cand[k];
                         if t == EOS_IM_END || t == EOS_EOT || req.out_ids.len() >= req.creq.max_tokens {
@@ -1557,6 +1601,7 @@ fn serve_http(
                     let mut finished = false;
                     req.spec_rounds += 1;
                     req.spec_accepted += out.n_acc;
+                    req.ema_acc_rate = req.ema_acc_rate * 0.82 + (((out.n_acc - 1) as f32) / 3.0) * 0.18;
                     for k in 1..out.n_acc {
                         let t = cand[k];
                         if t == EOS_IM_END || t == EOS_EOT || req.out_ids.len() >= req.creq.max_tokens {

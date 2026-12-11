@@ -138,26 +138,26 @@ Measured live on AMD Ryzen AI Max+ 395 / Radeon 8060S (`gfx1151`, 128 GB unified
 | English Technical Prose | `0.120 s` | **111.01 tok/s** | **108.40 tok/s** |
 | Korean Technical Explanation | `0.141 s` | **77.80 tok/s** | **73.97 tok/s** |
 
-### Multi-Stream Cross-Slot Batched Decode (`C=4` `4x4` & `C=8` `8x2` Single-Pass `M=16`, Distinct Salted Requests)
+### Multi-Stream Cross-Slot Batched Decode (`C=4` `4x4` & `C=8` Adaptive `8x2 ↔ 2x(4x4)` Auto-Gear, Distinct Salted Requests)
 
 | Concurrency & Workload | Max TTFT | Aggregate Pure Decode | Aggregate E2E | Per-Slot Avg |
 |---|---:|---:|---:|---:|
-| `C-Code` `C=4` | `0.61 s` | **217.58 tok/s** | **186.37 tok/s** | `53.3 tok/s` |
-| `Edit (Code)` `C=8` | `3.61 s` | **206.62 tok/s** | **138.37 tok/s** | `21.9 tok/s` |
-| `Edit (Code)` `C=4` | `2.03 s` | **203.45 tok/s** | **132.65 tok/s** | `46.9 tok/s` |
-| `C-Code` `C=8` | `1.22 s` | **203.25 tok/s** | **174.33 tok/s** | `25.8 tok/s` |
-| `JSON` `C=8` | `1.21 s` | **192.25 tok/s** (`197.02 sum`) | **166.12 tok/s** | `24.6 tok/s` |
-| `Prose` `C=8` | `1.20 s` | **179.89 tok/s** | **158.49 tok/s** | `21.8 tok/s` |
-| `JSON` `C=4` | `0.61 s` | **177.98 tok/s** | **156.81 tok/s** | `43.6 tok/s` |
-| `Prose` `C=4` | `0.60 s` | **116.01 tok/s** (`128.40 sum`) | **105.61 tok/s** | `32.1 tok/s` |
+| `Edit (Code)` `C=4` | `2.03 s` | **249.32 tok/s** | **150.67 tok/s** | `51.9 tok/s` |
+| `Edit (Code)` `C=8` (`2x(4x4)` auto) | `3.62 s` | **245.58 tok/s** | **156.10 tok/s** | `24.8 tok/s` |
+| `C-Code` `C=4` | `0.61 s` | **217.90 tok/s** | **186.62 tok/s** | `52.8 tok/s` |
+| `C-Code` `C=8` | `1.22 s` | **198.27 tok/s** | **170.66 tok/s** | `24.9 tok/s` |
+| `JSON` `C=8` (`8x2` auto) | `1.22 s` | **194.74 tok/s** | **166.53 tok/s** | `24.5 tok/s` |
+| `JSON` `C=4` | `0.61 s` | **183.83 tok/s** | **161.13 tok/s** | `46.1 tok/s` |
+| `Prose` `C=8` (`8x2` auto) | `1.20 s` | **183.14 tok/s** | **160.88 tok/s** | `22.4 tok/s` |
+| `Prose` `C=4` | `0.61 s` | **133.38 tok/s** (`145.81 sum`) | **119.20 tok/s** | `36.5 tok/s` |
 
 ### Prefill & GPU Prefix Snapshot Cache (Fused BF16 HC + Weight-Side FWHT-256 + Grouped BF16 WMMA MoE + WMMA QSA)
 
 | Context Length | Exact Tokens | Cold Prefill (TTFT) | Warm GPU Snapshot Replay (TTFT) |
 |---|---:|---:|---:|
-| `~4K` Context | `4,088` | **1,883.9 tok/s** (`2.170 s`) | **58,833.2 tok/s** (`0.0695 s`, bit-exact) |
-| `~16K` Context | `15,962` | **1,715.9 tok/s** (`9.302 s`) | **197,763.6 tok/s** (`0.0807 s`, bit-exact) |
-| `~32K` Context | `32,437` | **1,504.0 tok/s** (`21.567 s`) | — |
+| `~4K` Context | `4,086` | **1,887.1 tok/s** (`2.165 s`) | **59,463.2 tok/s** (`0.0687 s`, bit-exact) |
+| `~16K` Context | `15,966` | **1,718.7 tok/s** (`9.290 s`) | **197,317.2 tok/s** (`0.0809 s`, bit-exact) |
+| `~32K` Context | `32,436` | **1,505.0 tok/s** (`21.552 s`) | — |
 
 ### CLI Benchmark Command
 
